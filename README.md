@@ -15,21 +15,21 @@ Covers: SMU, lock-in amplifier, temperature controller, translation stage, spect
 
 ## Installation
 
-Choose one language version. Copy the `.claude/` directory into your project root:
+Choose one language version (`en/` or `cn/`), then follow the instructions for your environment.
 
-### English
+### Claude Code (CLI / Desktop / Web App)
+
+Copy the `.claude/` directory into your project root:
 
 ```bash
+# English
 cp -r en/.claude/ /path/to/your/project/
-```
 
-### 中文
-
-```bash
+# 中文
 cp -r cn/.claude/ /path/to/your/project/
 ```
 
-On Windows:
+On Windows (PowerShell):
 
 ```powershell
 # English
@@ -39,11 +39,22 @@ Copy-Item -Recurse en\.claude\ C:\path\to\your\project\
 Copy-Item -Recurse cn\.claude\ C:\path\to\your\project\
 ```
 
-After copying, the skill will be available automatically when you use Claude Code in that project.
+The skill will be available automatically when you use Claude Code in that project.
+
+### Claude.ai (Web Chat)
+
+If you're using Claude on [claude.ai](https://claude.ai) (not Claude Code):
+
+1. In the chat input bar, click the **+** icon → **Skills** → **Manage skills**
+2. On the Customize page, click **+** → **Create skill** → **Upload a skill**
+3. Upload the `SKILL.md` file from your chosen language version
+4. Create a **Project**, and upload `instrument_software_playbook.md` as a **Project Attachment**
+
+The skill will be available across conversations; the playbook provides the detailed reference within the project context.
 
 ## Usage
 
-The skill triggers automatically when you discuss instrument control software topics with Claude Code — no slash command needed. Example prompts:
+In Claude Code, the skill triggers automatically when you discuss instrument control software topics. In claude.ai web chat, type `/instrument-software` to invoke the skill. Example prompts:
 
 - "Help me write a driver for Keithley 2636B"
 - "Design the UI for an electromigration control app"
