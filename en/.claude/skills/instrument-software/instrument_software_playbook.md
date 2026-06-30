@@ -423,7 +423,7 @@ Immutable parameter inputs become read-only with a grayed-out background. Mutabl
 
 **Never lose data.** This is the non-negotiable baseline for instrument software.
 
-- Write and flush every data point immediately after measurement. A crash loses at most the last point.
+- Flush data to disk periodically (e.g., every N points or every few seconds) rather than per-point. Per-point flushing at high acquisition rates causes excessive disk writes that can trigger I/O errors. Choose a flush interval appropriate to your acquisition rate; a crash loses at most the data points since the last flush.
 - Filenames include timestamps; never overwrite existing files. On name collision, auto-append a suffix.
 - Automatically save a complete parameter configuration (preset name, all parameter values, metadata) as a JSON file in the same directory as the data files, ensuring reproducibility.
 - Data files should be split into three: raw data (every measurement point), sweep/cycle summary (one entry per sweep), event log (threshold triggers, compliance events, user actions).
@@ -441,6 +441,10 @@ Immutable parameter inputs become read-only with a grayed-out background. Mutabl
 ## 3. AI-Assisted Instrument Software Development Workflow
 
 ### 3.1 Overall Process
+
+**When used in Chat (claude.ai web):** Output documentation only — CLAUDE.md, project Spec (module interfaces, algorithm pseudocode, data formats), design briefs. Do not output code; leave implementation to Claude Code.
+
+**When used in Claude Code:** Follow this development flow:
 
 ```
 1. Read reference papers / instrument manuals → extract experiment algorithms and instrument commands
@@ -522,7 +526,7 @@ Quick reference checklist for instrument control software development:
 - [ ] Detect leftover output state on startup
 
 ### Data
-- [ ] Real-time write + flush per data point
+- [ ] Periodic flush (every N points or every few seconds; avoid per-point flush to prevent I/O errors)
 - [ ] Filenames include timestamps, never overwrite
 - [ ] Parameter config saved alongside data files
 - [ ] Metadata (sample ID, description) embedded in data files
@@ -683,9 +687,10 @@ writer = csv.writer(csv_file)
 # ... experiment runs ...
 # Crash → csv_file never closed → data may be lost
 
-# ✅ Approach 1: Flush after every write
+# ✅ Approach 1: Periodic flush (not per-row, to avoid I/O errors at high acquisition rates)
 writer.writerow(data)
-csv_file.flush()  # Ensure written to disk
+if row_count % flush_interval == 0:
+    csv_file.flush()  # Periodically ensure written to disk
 
 # ✅ Approach 2: Register cleanup with atexit
 import atexit

@@ -110,13 +110,17 @@ Dual font system: monospace (IBM Plex Mono / JetBrains Mono) for all numerical d
 
 ## Data Safety
 
-- Flush every data point immediately, never buffer
+- Flush periodically (e.g., every N points or every few seconds) rather than per-point, to avoid excessive disk writes that can cause errors
 - Filenames include timestamps, never overwrite
 - Parameter JSON saved alongside data files
 - Metadata (sample ID, description) stored with data
 - On startup, detect and safely handle leftover instrument output state
 
 ## AI-Assisted Development Workflow
+
+**When used in Chat (claude.ai web):** Output documentation only — CLAUDE.md, project Spec (module interfaces, algorithm pseudocode, data formats), design briefs. Do not output code; leave implementation to Claude Code.
+
+**When used in Claude Code:** Follow this development flow:
 
 ```
 Read literature / manuals → Discuss & confirm requirements → Write Spec (interfaces + pseudocode + data formats)
