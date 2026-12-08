@@ -49,7 +49,7 @@ Must implement `emergency_off()`: zero output → turn off, as the fastest safe 
 ## Several Clients / Several Devices: Make It a Service (playbook 1.6–1.8)
 
 - With several clients (web + CLI + agent), several devices, or remote use, turn the experiment-logic layer into a long-running service: the single source of truth, commands serialized under a lock; the web UI uses WebSocket, CLI/agents use REST, both through one command dispatch; state changes broadcast to every client.
-- The receive thread only parses and enqueues; disk writes go to a dedicated writer thread with periodic flushes — never fsync on the receive thread. On Windows the service raises its own process priority.
+- The receive thread only parses and enqueues; at high rates disk writes go to a dedicated writer thread — never fsync on the receive thread. On Windows the service raises its own process priority.
 - Three kinds of hardware: commercial devices via official libraries; proprietary devices by recording the vendor software's traffic, checking it against the spec and replay-testing; home-built devices with a line-based text protocol (a reply for every command, a versioned boot banner, `?` for full state).
 - Find devices by hardware identity (VID:PID, serial number, `*IDN?`), not hard-coded COM ports or device names; check them against the configuration at start-up.
 - Prefer hardware timing to software timing; presets store the whole recipe; every device has a simulator (`--mock`).
@@ -137,7 +137,7 @@ Dual font system: monospace (IBM Plex Mono / JetBrains Mono) for all numerical d
 
 ## Data Safety
 
-- Flush periodically (e.g., every N points or every few seconds), on a dedicated writer thread, so writing never holds up acquisition
+- `flush()` after every point is cheap (OS cache only) and survives a program crash; `fsync()` waits for the disk, so call it only at close (or periodically on the writer thread), never per point or on an acquisition thread
 - Filenames include timestamps, never overwrite; when called by a script or agent, refuse a name collision outright
 - With shared use, one data folder per person
 - Parameter JSON saved alongside data files

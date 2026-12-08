@@ -160,7 +160,7 @@ Design points:
 With high-rate streaming acquisition (e.g. hundreds of frames per second over a USB virtual serial port), the receive thread must keep draining the device. If it stops for a few hundred milliseconds, the device's transmit buffer fills up; some devices then wedge and only a power cycle recovers them.
 
 - The receive thread does one thing: parse the data and put ready-made messages on a queue. File writing, network broadcast and computation belong to other threads.
-- Disk writes go to a dedicated writer thread that flushes periodically; never flush or fsync on the receive thread (one fsync can block for tens to hundreds of milliseconds).
+- At high rates, file writing goes to a dedicated writer thread. Never call `fsync` on the receive thread: it waits for the physical disk and can block for tens to hundreds of milliseconds. (A plain `flush()` only hands the data to the OS cache and is cheap.)
 - Thread → asyncio: the receive thread only appends to a buffer, which the event loop drains in batches for broadcast (`call_soon_threadsafe` or a timer task). The receive thread itself never awaits and never does I/O.
 - On Windows, have the service raise its own process priority at start-up rather than relying on someone setting it in Task Manager (lost on every restart).
 - Diagnosing "random hangs": rule causes out one by one with controlled comparisons (with vs. without disk writes, with vs. without UI, one device vs. several). Look at the software first; don't jump to hardware or EMI explanations.
@@ -489,7 +489,7 @@ Immutable parameter inputs become read-only with a grayed-out background. Mutabl
 
 **Never lose data.** This is the non-negotiable baseline for instrument software.
 
-- Flush data to disk periodically (e.g., every N points or every few seconds) rather than per-point; at high acquisition rates, do the writing on a dedicated writer thread, never on the receive thread (see 1.7). A per-point flush (especially fsync) can block for tens to hundreds of milliseconds and hold up acquisition. Choose a flush interval appropriate to your acquisition rate; a crash loses at most the data points since the last flush.
+- Tell `flush()` and `fsync()` apart. `flush()` hands the data to the operating system's cache: cheap, and enough that a crash of the program loses nothing, so flushing after every point is fine (for slow measurements it is the simplest safe choice). `fsync()` waits until the data is on the physical disk and can block for tens to hundreds of milliseconds: never call it per point or on an acquisition thread. Call it once when the file is closed (or every few seconds on the writer thread, if a power cut must not cost data). At high acquisition rates, do all file writing on a dedicated writer thread (see 1.7).
 - Filenames include timestamps; never overwrite existing files. On a name collision: an interactive UI may auto-append a suffix; when called by a script or an agent, refuse and say why (see 4.3), and let the caller choose a new name or an explicit overwrite.
 - When several people share one instrument, each person's data goes into their own folder (given as an absolute path), never into the data root or someone else's folder.
 - Automatically save a complete parameter configuration (preset name, all parameter values, metadata) as a JSON file in the same directory as the data files, ensuring reproducibility.
@@ -706,7 +706,7 @@ Quick reference checklist for instrument control software development:
 - [ ] Detect leftover output state on startup
 
 ### Data
-- [ ] Periodic flush (every N points or every few seconds; avoid per-point flush to prevent I/O errors)
+- [ ] `flush()` after every point (cheap, OS cache only); `fsync()` only at close or periodically on the writer thread, never per point or on an acquisition thread
 - [ ] Filenames include timestamps, never overwrite
 - [ ] Parameter config saved alongside data files
 - [ ] Metadata (sample ID, description) embedded in data files
@@ -895,10 +895,10 @@ writer = csv.writer(csv_file)
 # ... experiment runs ...
 # Crash → csv_file never closed → data may be lost
 
-# ✅ Approach 1: Periodic flush (not per-row; at high rates write on a dedicated writer thread, see 1.7)
+# ✅ Approach 1: flush after every row (cheap: it only reaches the OS cache)
 writer.writerow(data)
-if row_count % flush_interval == 0:
-    csv_file.flush()  # Periodically ensure written to disk
+csv_file.flush()  # a crash of the program now loses nothing
+# fsync only once, at close: it waits for the physical disk (see 2.10)
 
 # ✅ Approach 2: Register cleanup with atexit
 import atexit

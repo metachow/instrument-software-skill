@@ -11,7 +11,7 @@ Distilled from two projects: a single-SMU electromigration control app (iFBEM) a
 - **Three-layer architecture** (Driver → Experiment Logic → UI) with queue decoupling
 - **Safety check chain** executed after every measurement point
 - **UX design system** — layout, color, typography, validation, and numerical display conventions
-- **Data safety** — periodic flush on a dedicated writer thread, timestamped files, parameter binding
+- **Data safety** — `flush()` every point (cheap), `fsync()` only at close and never on an acquisition thread, timestamped files, parameter binding
 - **Common pitfalls** — float serialization, VISA timing, thread safety, Chart.js performance
 - **Service architecture** — one long-running service as the single source of truth for web UI, CLI and AI agents; acquisition threads that never stall
 - **Multi-device integration** — commercial, proprietary (reverse-engineered) and home-built hardware under one coordinator; a simulator for every device
