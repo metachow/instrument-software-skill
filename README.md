@@ -9,14 +9,14 @@ Distilled from two projects: a single-SMU electromigration control app (iFBEM) a
 ## What's included
 
 - **Three-layer architecture** (Driver → Experiment Logic → UI) with queue decoupling
-- **Safety check chain** executed after every measurement point
-- **UX design system** — layout, color, typography, validation, and numerical display conventions
-- **Data safety** — `flush()` every point (cheap), `fsync()` only at close and never on an acquisition thread, timestamped files, parameter binding
-- **Common pitfalls** — float serialization, VISA timing, thread safety, Chart.js performance
+- **Safety in three layers** — the instrument's own limits, a software check chain after every measurement point, and a watchdog; a defined safe state and shutdown order for every device
+- **UX design system** — layout, color (with contrast requirements), typography, validation, and numerical display conventions
+- **Data safety** — `flush()` every point (cheap), `fsync()` only at close and never on an acquisition thread, full-precision storage, unambiguous timestamps, append-only formats during acquisition, parameter binding
+- **Common pitfalls** — float serialization, VISA timing and backends, thread safety, file handling across kinds of crash, serial ports and Arduino resets, Chart.js performance
 - **Service architecture** — one long-running service as the single source of truth for web UI, CLI and AI agents; acquisition threads that never stall
 - **Multi-device integration** — commercial, proprietary (reverse-engineered) and home-built hardware under one coordinator; a simulator for every device
-- **AI agent operation** — agent-friendly CLI/REST conventions, dry run, `wait`, server-side guardrails, operation log, job queue, an operating skill shipped with the app, shared-use rules, autonomous experimental decisions within agreed bounds
-- **Deployment & remote operation** — single-file executable, safe deploys with rollback, Tailscale, unattended instrument PCs
+- **AI agent operation** — agent-friendly CLI/REST conventions, request IDs for safe resends, simulator by default, dry run, `wait`, server-side guardrails, operation log, job queue, an operating skill shipped with the app, shared-use rules, autonomous experimental decisions within agreed bounds
+- **Deployment & remote operation** — packaged executable, safe deploys with rollback, Tailscale with access control and per-user identity, unattended instrument PCs
 - **AI-assisted development workflow** — claude.ai for architecture, the Spec and the frontend prototype; Claude Code for implementation and integration, with handovers in both directions; writing lessons back as the software is used
 
 ## Installation
@@ -53,12 +53,19 @@ The skill will be available automatically when you use Claude Code in that proje
 
 If you're using Claude on [claude.ai](https://claude.ai) (not Claude Code):
 
-1. In the chat input bar, click the **+** icon → **Skills** → **Manage skills**
-2. On the Customize page, click **+** → **Create skill** → **Upload a skill**
-3. Upload the `SKILL.md` file from your chosen language version
-4. Create a **Project**, and upload `instrument_software_playbook.md` as a **Project Attachment**
+1. Zip the skill folder of your chosen language version, so that `SKILL.md` and `instrument_software_playbook.md` travel together:
 
-The skill will be available across conversations; the playbook provides the detailed reference within the project context.
+   ```bash
+   # English (use cn/ for 中文)
+   cd en/.claude/skills && zip -r instrument-software.zip instrument-software
+   ```
+
+   On Windows (PowerShell): `Compress-Archive en\.claude\skills\instrument-software instrument-software.zip`
+2. In the chat input bar, click the **+** icon → **Skills** → **Manage skills**
+3. On the Customize page, click **+** → **Create skill** → **Upload a skill**
+4. Upload `instrument-software.zip`
+
+The skill, playbook included, will be available in every conversation; no Project is needed. (If you already uploaded only `SKILL.md` and put the playbook in a Project, re-upload the zip: the skill expects the playbook in its own folder.)
 
 ## Usage
 
