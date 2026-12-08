@@ -35,7 +35,7 @@ Driver layer design guidelines:
 - Never combine multiple instrument operations into a single method (e.g., "sweep I-V" does not belong in the driver)
 - Support multi-channel instruments via a channel parameter; never hard-code channel selection
 - Support Context Manager (`with` statement); guarantee output off and connection released on exit
-- Include an `emergency_off()` method for the fastest possible safe shutdown (zero output → turn off)
+- Include an `emergency_off()` method that puts the device into its safe state as fast as possible (for an SMU: zero output → turn off; for other devices see 1.5)
 - No data processing in the driver (no resistance calculation, no averaging, no decision-making)
 
 Experiment logic layer design guidelines:
@@ -66,9 +66,10 @@ This allows the same driver to be reused across completely different experiment 
 ### 1.3 Communication Protocol Considerations
 
 - Confirm which protocol the instrument uses (SCPI / TSP / vendor-proprietary) — never assume
-- Obtain the instrument programming manual before writing the driver; never guess command syntax from memory
-- Use PyVISA for VISA communication; supports GPIB/USB/LAN/Serial
-- Validate the format of every `query()` response; add retry logic
+- Obtain the instrument programming manual before writing the driver; never guess command syntax from memory. If the manual isn't available yet, mark every command written from memory with `# UNVERIFIED`, and write a verification script that sends each one to the real instrument and prints the reply, so a person can confirm it before the mark is removed
+- Use PyVISA for VISA communication; supports GPIB/USB/LAN/Serial (choosing the backend: see 7.9)
+- Validate the format of every `query()` response (see 7.2)
+- Retry automatically only for pure read queries. Never retry commands that change the instrument's state (setpoints, output on/off, "move one step", triggering a pulse): the command may already have run, and resending runs it again. On an error, read the state back to find out whether it ran
 - Set reasonable communication timeouts (typically 3–10 seconds)
 - Never hard-code device addresses: COM port numbers, VISA resource names and DAQ device names can all change after a replug, a device swap or a reboot. Find devices by hardware identity (USB VID:PID, serial number, `*IDN?`), and at start-up compare the devices actually detected with the configuration; on a mismatch, fail with a clear message instead of connecting to the wrong device
 
@@ -88,8 +89,8 @@ while termination conditions not met and not user-aborted:
     Measure response
     
     Execute safety check chain:
-        Check compliance / limits
-        Check open circuit / short circuit / anomalies
+        Check the limit status the device reports
+        Check the reading is plausible (open / short / disagrees with setpoint)
         Check absolute safety limits
         Check communication status
         Check user control commands
@@ -112,22 +113,34 @@ Feedback criteria design patterns:
 - **Adaptive threshold**: Dynamically adjusts as the experiment progresses — lenient early on, sensitive near the end
 
 The safety check chain is an ordered checklist executed immediately after every measurement point. Any triggered check takes priority over feedback criteria:
-1. Instrument compliance / limit status
-2. Open circuit detection (current below noise floor)
-3. Short circuit detection (anomalously low resistance)
-4. Absolute safety limits (stimulus exceeds maximum)
-5. Communication timeout / error
-6. User abort command
+1. Limit status reported by the device: SMU compliance, a temperature controller's over-temperature flag, an MFC alarm bit
+2. Plausibility of the reading: in electrical measurements, open circuit (current below the noise floor) and short circuit (anomalously low resistance); in a gas line, a flow read-back far from its setpoint; on a stage, a position that disagrees with the command
+3. Absolute safety limits: stimulus beyond the maximum (hard-coded, cannot be overridden by user parameters)
+4. Communication timeout / error
+5. User abort command
 
-### 1.5 Emergency Stop
+### 1.5 Safety Layers and Emergency Stop
 
-The emergency stop must be the fastest-responding path in the system. Two implementation approaches:
+The software check chain runs only after each measurement point. Between two points, or when the host hangs or crashes, it protects nothing. So safety comes in three layers, the lower the more dependable:
+
+| Layer | When it acts | Examples |
+|-------|--------------|----------|
+| 1. The instrument's own limits | Always, including when the host is dead | SMU compliance and source limits, interlock, output-off mode; a temperature controller's over-temperature cut-off; an MFC's full scale |
+| 2. Software check chain | After every measurement point | The chain in 1.4 |
+| 3. Watchdog | When the host or the service stops responding | The service sends a heartbeat; home-built firmware returns to its safe state when no heartbeat arrives for N seconds; on instruments that run scripts (e.g. TSP), run the control loop itself on the instrument |
+
+- Set layer 1 before every run, from this run's parameters rather than the instrument's defaults. The software limits may be stricter, but never use the software layer in place of it.
+- The longer a run is unattended, remote or agent-driven, the less you can do without layer 3. Detecting leftover output at start-up (2.11) only helps after a restart; it does nothing about the hours when the service is hung with the output still on.
+
+**Each device's safe state.** `emergency_off()` doesn't always mean "switch everything off": an SMU zeroes and turns its output off; a heater turns heating off; a gas line may switch to an inert purge rather than closing every valve. Write down each device's safe state. With several devices, also write down the shutdown order (e.g. stop the sample gas, then the heating), and let the service object (1.6) carry it out in that order.
+
+**Implementing the emergency stop.** The emergency stop must be the fastest-responding path in the system. Two implementation approaches:
 
 **Approach A: Via control queue.** The UI sends an abort command to control_queue; the measurement loop checks it on every iteration. Pros: thread-safe. Cons: maximum latency equals one measurement cycle. Suitable when cycle time is short (<100ms).
 
-**Approach B: threading.Event + direct call.** The UI sets an Event flag and simultaneously calls `smu.emergency_off()` directly across threads. Pros: near-instantaneous response. Cons: cross-thread instrument access; requires emergency_off to be thread-safe (usually is, since it only sends one command). Suitable when cycle time is long or the sample is sensitive.
+**Approach B: threading.Event + direct instrument access.** The UI sets an Event flag, and the emergency path shuts the instrument down without waiting for the current cycle to end. Note that a PyVISA session is not thread-safe: the measurement thread may be in the read phase of a `query()` when another thread writes, and the reads and writes interleave; and since the instrument executes commands in order, the inserted command waits for the current measurement anyway. So: route all instrument access through one lock; on the emergency path call `inst.clear()` first (VISA device clear: aborts the instrument's current operation and clears its buffers), then `emergency_off()`. Suitable when cycle time is long or the sample is sensitive.
 
-Recommendation: start with Approach A; switch to Approach B if testing reveals unacceptable response latency.
+Recommendation: start with Approach A; switch to Approach B if testing reveals unacceptable response latency. Either way, a software emergency stop is only layer 2; layer 1 is what really backs you up.
 
 ### 1.6 From "a Program" to "a Service": One Source of Truth
 
@@ -178,14 +191,15 @@ The hardware on one experimental platform usually comes from three kinds of sour
 Protocol advice for home-built devices:
 
 - One command per line; every command gets a definite reply, sent only once the action is complete.
-- On power-up, print a boot banner with a version number, so the host can confirm it reached the right device and a matching firmware.
+- On power-up, print a boot banner with a version number, so the host can confirm it reached the right device and a matching firmware. The host sends its first command only after reading the banner (many Arduinos reset when the port is opened; see 7.8).
 - Provide a command that reports the full state (e.g. `?`), so the host can restore its view after a reconnect.
+- Build a watchdog into the firmware: if no command (or dedicated heartbeat) arrives from the host for N seconds, return to the safe state, and report the timeout in the next reply (layer 3 in 1.5).
 
 Coordinating several devices:
 
 - Only the service object (1.6) orchestrates timing across devices; drivers never call each other.
 - Prefer hardware timing to software timing: e.g. let the DAQ output a flow waveform on its own hardware clock, and have the software only start it and read it back. Accumulated `sleep` error becomes obvious over a multi-hour run.
-- Record data from all devices against one time base (or keep each device's timestamps plus how they align); when saved to separate files, give the files matching names.
+- Record data from all devices against one time base (or keep each device's timestamps plus how they align); when saved to separate files, give the files matching names. Use a monotonic clock (`time.monotonic()` / `time.perf_counter()`) for intervals and alignment, since the system clock can be adjusted (NTP sync and the like) and jump; record one wall-clock start time per file as the anchor (see 2.10).
 - A preset stores the whole recipe: acquisition settings + each device's program + channel/sample names, so one load reproduces the entire experiment.
 - Every device gets a simulator (see 3.6).
 
@@ -193,7 +207,7 @@ Coordinating several devices:
 
 ## 2. Instrument Software UX Design Principles
 
-This is the most important section of this document. Users of instrument software are researchers — they care about their experimental data and results, not the software itself. Good instrument software should minimize user actions, minimize user errors, and never lose data.
+This is the longest section of this document. Safety (1.4–1.5) decides whether accidents happen; UX decides whether the software is pleasant to use and whether operator mistakes slip through. Users of instrument software are researchers — they care about their experimental data and results, not the software itself. Good instrument software should minimize user actions, minimize user errors, and never lose data.
 
 ### 2.1 Design Direction
 
@@ -283,14 +297,16 @@ Color in instrument software is not decoration — it is **information encoding*
 
 #### Four-Color Status System
 
-The entire application needs only four semantic colors, plus neutral grays:
+The entire application needs only four semantic colors, plus neutral grays. The values below are based on Tailwind's default palette and are only a starting point: when the project or team already has a design system, it takes precedence, but the semantics and the contrast requirement stay.
 
 | Semantic | Usage | Light Theme | Dark Theme |
 |----------|-------|-------------|------------|
 | **Blue** | Primary actions, selection, links, info | #2563eb | #3b82f6 |
-| **Green** | Ready, success, normal, connected | #059669 | #10b981 |
-| **Amber** | Running, warning, attention needed | #d97706 | #f59e0b |
-| **Red** | Error, danger, emergency stop | #dc2626 | #ef4444 |
+| **Green** | Ready, success, normal, connected | #047857 | #10b981 |
+| **Amber** | Running, warning, attention needed | #b45309 | #f59e0b |
+| **Red** | Error, danger | #dc2626 | #ef4444 |
+
+Every color used for text needs a contrast ratio of at least 4.5:1 against its background (WCAG AA). The common light-theme green #059669 and amber #d97706 reach only 3.8 and 3.2 on white, too faint for status text, so the table uses the next shade darker, #047857 and #b45309.
 
 Each semantic color needs three variants:
 - **Normal**: for text, icons, lines
@@ -299,7 +315,7 @@ Each semantic color needs three variants:
 
 ```
 Example with green:
-  Light theme: normal #059669 / tinted bg #ecfdf5 / border #a7f3d0
+  Light theme: normal #047857 / tinted bg #ecfdf5 / border #a7f3d0
   Dark theme:  normal #10b981 / tinted bg rgba(16,185,129,0.15) / border rgba(16,185,129,0.25)
 ```
 
@@ -328,8 +344,10 @@ Three levels of text color are sufficient — no more:
 | Level | Usage | Light Theme | Dark Theme |
 |-------|-------|-------------|------------|
 | Primary | Headings, key values | #1a1d25 | #e2e8f0 |
-| Secondary | Labels, descriptions | #5a6175 | #8b9fc5 |
-| Muted | Units, placeholders, tertiary info | #8c91a3 | #4a5f85 |
+| Secondary | Labels, descriptions, units | #5a6175 | #8b9fc5 |
+| Muted | Placeholders, auxiliary info that doesn't affect a reading | #6b7084 | #7a8cad |
+
+All three levels reach 4.5:1 on every background level. **Never use the muted color for units**: an SI prefix is a factor of 10³ on its own, and reading n for μ is a thousandfold error, so units get at least the secondary color (see 2.4).
 
 #### Chart Color Strategies
 
@@ -352,8 +370,9 @@ Neutral chart elements (grid lines, tick labels, axis titles) should be very res
 - Don't use large areas of highly saturated color
 - Don't use more than 4 semantic colors (blue / green / amber / red covers all cases)
 - Don't use color as the only information encoding — always pair with text / icons / line styles for redundancy (consider colorblind users and B&W printing)
-- Don't use red for routine action buttons — red is reserved for "dangerous / irreversible" actions (e.g., Abort)
-- Don't make the Abort button prominent by default — it should sit quietly and only turn red on hover
+- Don't use red for routine action buttons — red is reserved for "danger"
+- Tell two kinds of "irreversible" apart: stopping the stimulus (Abort, emergency stop) is the safe direction for the sample and needs no confirmation — one click stops it; deleting or overwriting data is the destructive kind that needs confirming
+- During a run, keep the Abort button in one fixed place and always visible (top bar or the sidebar's control area), never somewhere that needs scrolling. Don't rely on hover to reveal its styling: operating remotely from a phone or tablet, there is no hover. It can use a neutral outline when idle and turn solid red once a run starts
 
 ### 2.4 Typography
 
@@ -381,7 +400,9 @@ Keep it to 4–5 levels — no more:
 | Body value | 12–14px, Regular/Medium | Mono | Input fields, chart ticks, logs |
 | UI heading | 13–15px, SemiBold | Sans-serif | Card titles, chart titles |
 | UI body | 12–13px, Regular | Sans-serif | Parameter labels, button text |
-| Auxiliary | 10–11px, Medium | Either | Units, section headers (uppercase), subtitles |
+| Auxiliary | 10–11px, Medium | Either | Section headers (uppercase), subtitles |
+
+A unit follows the value it belongs to: the same size or one step smaller, and no fainter than the secondary color.
 
 #### Numerical Display Stability
 
@@ -389,7 +410,7 @@ Values updating rapidly must not cause UI jitter. How to prevent it:
 
 - Reserve fixed width for numerical regions (set `min-width` based on maximum possible digit count)
 - Use monospace font + right-align (or decimal-point align)
-- Units follow the number but are visually muted (smaller size, lighter color)
+- Units follow the number and may be one size smaller, but no fainter than the secondary color (one wrong SI prefix is a factor of 10³)
 - Never animate/transition numerical value changes — measurement data is real-time; animation makes it feel unreliable
 
 ### 2.5 Reducing Parameter Input
@@ -438,7 +459,7 @@ Pressing Start should not immediately begin the experiment. Instead, display a c
 - ❌ Open circuit — check probe/wire connections
 - ⚠️ Anomalously low resistance (possible short circuit)
 
-If the self-test fails, the Confirm button is disabled.
+If the self-test fails, the Confirm button is disabled. Make the self-test stimulus amplitude a parameter: for sensitive samples (nanogaps, biological samples), even a "tiny" stimulus can matter and must be agreed in advance.
 
 **(3) Experiment metadata.** Required fields: sample ID, brief description. Optional fields: operator name, environmental conditions. Cannot start without filling required fields. Metadata is saved alongside data files, ensuring traceability months later.
 
@@ -457,13 +478,15 @@ Formatting rules:
 - Half-space between number and unit
 - Ratios / proportions display as percentages (5.0%, not 0.05)
 
+**Formatting is for display only.** What goes into files, to the frontend and into analysis code is the raw value at full precision (in Python `repr(x)` or `format(x, ".17g")`). Never write the output of `f"{R:.3f}"` to a CSV: once the 3–4 displayed digits are in the data file, the rest is gone for good.
+
 Input fields should accept multiple formats:
 - Plain number: "0.1"
-- SI-prefixed: "100m" (= 0.1)
+- SI-prefixed: "100m" (= 0.1); accept `u` in place of `μ`
 - Scientific notation: "1e-1" (= 0.1)
 - Percentage (for ratio parameters): "5%" (= 0.05)
 
-On blur, the input field auto-normalizes to a standard format.
+SI prefixes are case-sensitive: `m` = 10⁻³, `M` = 10⁶, one Shift key apart. On blur, the input field auto-normalizes and echoes the parsed value with its unit (typing "1M" shows "1.00 MΩ"), so the user sees what the software understood.
 
 **Chart axis ticks should also adapt.** Y-axis units switch as data range changes (Ω → kΩ → MΩ); axis titles update accordingly; tick labels stay concise.
 
@@ -494,6 +517,9 @@ Immutable parameter inputs become read-only with a grayed-out background. Mutabl
 - When several people share one instrument, each person's data goes into their own folder (given as an absolute path), never into the data root or someone else's folder.
 - Automatically save a complete parameter configuration (preset name, all parameter values, metadata) as a JSON file in the same directory as the data files, ensuring reproducibility.
 - Data files should be split into three: raw data (every measurement point), sweep/cycle summary (one entry per sweep), event log (threshold triggers, compliance events, user actions).
+- Write values at full precision (see 2.8), with units in the column names (e.g. `I_A`, `R_ohm`) or in the file header.
+- Time: local time in file names is fine for people; in metadata and event logs use ISO 8601 with the UTC offset (e.g. `2026-12-08T16:21:05+09:00`), so remote use across time zones stays unambiguous. Time columns in the data hold relative seconds from a monotonic clock, plus the start time as the anchor (see 1.8).
+- File format: during acquisition use an append-only format (CSV or a simple binary append), so the part already written stays readable after a crash; HDF5 without SWMR mode can corrupt the whole file if the writer dies mid-write. If you need HDF5/Parquet, convert after the run.
 
 **Data-parameter binding.** Data file headers or companion JSON files contain the complete experiment parameters. Downstream analysis reads parameters automatically — never require the user to manually re-enter them. This prevents the "analyzed with wrong parameters" error.
 
@@ -509,19 +535,19 @@ Immutable parameter inputs become read-only with a grayed-out background. Mutabl
 
 ### 3.1 Overall Process: claude.ai Designs, Claude Code Builds
 
-**Work out where you are first.** In Claude Code you can read and write the project's files and run commands. In claude.ai (web chat) you only have the conversation, uploaded files and Project attachments: you cannot run the code or reach the instrument. A project moves between the two:
+**Work out where you are first.** What splits the work is not whether you can run code but whether you can reach the project repository and the instrument. In Claude Code you can read and write the project repository, run the project's code, and test on the computer wired to the instrument. In claude.ai (web chat) you have the conversation, uploaded files and Project attachments, and you can run code in a sandbox and make the HTML prototype an artifact directly, but you cannot reach the project repository or the instrument. A project moves between the two:
 
 | Step | Where | What comes out |
 |---|---|---|
 | 1. Discuss the architecture; gather papers, instrument manuals, protocol documents, existing scripts | claude.ai | Decisions: hardware configuration, sample parameters, algorithm, safety conditions |
 | 2. Write the documents | claude.ai | Spec (3.2), CLAUDE.md (3.3), development checklist |
 | 3. Build the backend module by module from the Spec (3.4) | Claude Code | Drivers, simulators, logic, storage, service, tests |
-| 4. Meanwhile, polish the frontend (3.5) | claude.ai (+ Claude Design) | Design brief + HTML prototype with mock data |
+| 4. Meanwhile, polish the frontend (3.5) | claude.ai (+ Claude Design) | Design brief + HTML prototype with mock data (can be an artifact) |
 | 5. Implement the frontend from the prototype and integrate it | Claude Code | A working UI wired to the service |
 | 6. Test communication and safety on the real instrument | Claude Code + a person | Drivers confirmed on hardware |
 
 **In claude.ai:**
-- Produce documents and prototypes, not production code.
+- Produce documents and prototypes, not production code. Short code run in the sandbox to check an algorithm, a data format or a derived value is fine, but it is not a deliverable.
 - Write each document as a file ready to drop into the repo, and say where it goes (`CLAUDE.md`, `docs/spec.md`, `docs/design-brief.md`, `prototype/index.html`).
 - The prototype's mock data follows the Spec's data and message formats, so wiring it to the real service changes no field names.
 - When a decision changes, update the Spec, not only the conversation: Claude Code reads the files, not the chat.
@@ -568,6 +594,10 @@ Recommended order (from independent to dependent):
 
 Test each module independently before proceeding to the next. The driver layer must be manually tested on real instrument hardware — never rely solely on AI running mocks. Whenever a device driver is finished, write its simulator alongside it (see 3.6).
 
+Tests come in two kinds:
+- **Simulator tests** need no instrument; Claude Code can run them after every change.
+- **Hardware tests** are kept apart by a marker (e.g. `pytest -m hardware`) and run by a person on the computer wired to the instrument. Write a hardware smoke script for each device: connect, identify, read once, set a small safe value and read it back, trigger `emergency_off()` once, and print a report. The person runs it and hands the report to Claude Code. That turns "drivers must be tested on real hardware" from a reminder into a step that repeats after every driver change.
+
 ### 3.5 Frontend Development Strategy
 
 This runs in claude.ai while Claude Code builds the backend (3.1); only the last step happens in Claude Code.
@@ -606,7 +636,8 @@ Once there is a service interface (1.6), an AI agent can operate the instrument 
 - Each command prints exactly one JSON document on stdout (pure ASCII when piped); notes and progress go to stderr. An agent can parse the output directly, unpolluted by messages.
 - Every reply has an `ok` field. `ok: false` means **this command was refused**, with the reason in `error`; it does not mean the device is disconnected. Only `connected` in the status reply says that.
 - Mark replies that timed out (e.g. `timed_out: true`): the command may well have succeeded, so check the state instead of resending.
-- Let an environment variable select the server, and say on stderr which server is in use (a local simulator or the real instrument remotely).
+- Better still, make resending itself safe: the client generates a request ID for every state-changing command; the service remembers the IDs it has recently executed and, on a repeated ID, returns the earlier result instead of running the command again.
+- Let an environment variable select the server, and say on stderr which server is in use (a local simulator or the real instrument remotely). Default to the local simulator; state-changing commands against the real instrument need an explicit flag (e.g. `--live`) or environment variable. Every reply carries a `mock` field. That way an agent practising or testing can't operate the real instrument by accident.
 - Also document the REST API, so an agent can call it directly when the CLI is unavailable.
 
 ### 4.2 Endpoints Built for Agents
@@ -631,7 +662,7 @@ Once there is a service interface (1.6), an AI agent can operate the instrument 
 
 ### 4.4 Traceability
 
-- One operation log: every command (source — web UI or REST — parameters, success or refusal) and every device event (connect, start, end, error) on a single timeline, persisted to a file. When something unexpected happens, read it first.
+- One operation log: every command (source — web UI or REST — who sent it (see 5.3), parameters, success or refusal) and every device event (connect, start, end, error) on a single timeline, persisted to a file. When something unexpected happens, read it first.
 - Every measurement writes a metadata file by default (configuration, device programs, sample/channel names, operator, run summary), named after the data file and stored next to it.
 
 ### 4.5 Long Jobs Belong on the Server
@@ -655,7 +686,7 @@ Once there is a service interface (1.6), an AI agent can operate the instrument 
 Put site rules on the instrument PC (e.g. that machine's CLAUDE.md), which every agent working on that PC, or connecting to it remotely, must follow:
 
 - Data ownership: one data folder per person, given as an absolute path; never write into, move or delete other people's files; when unsure whose data a run is, ask.
-- If a measurement or job queue is running, report who is running what; don't stop, restart or change anything.
+- If a measurement or job queue is running, report who is running what; don't stop, restart or change anything. Even if someone else's run looks abnormal, handling it is the job of the service's safety layers (1.5); the agent reports it to a person and does not stop other people's runs, unless the site rules explicitly allow it.
 - What is specific to this PC: how the software starts, which device is on which port, the order in which to troubleshoot.
 
 ### 4.8 Letting the Agent Make Experimental Decisions
@@ -671,7 +702,8 @@ Put site rules on the instrument PC (e.g. that machine's CLAUDE.md), which every
 
 ### 5.1 Packaging and Start-Up
 
-- Package as a single-file executable (e.g. PyInstaller) with a small launcher window, so PCs without Python can run it.
+- Package as an executable (e.g. PyInstaller) with a small launcher window, so PCs without Python can run it. Driver runtimes such as NI-VISA and NI-DAQmx still have to be installed separately on the instrument PC; put their versions in the deployment notes.
+- On instrument PCs prefer onedir (one folder) to onefile (a single exe): onefile unpacks to a temporary folder on every start, starts slowly, and is more often flagged and blocked by institutional antivirus. When it is blocked, ask IT to allow-list it; don't have users switch their antivirus off.
 - Keep the version number in one place (e.g. a VERSION file) and stamp it into the app and the frontend at build time.
 - On an unattended instrument PC, start the service at logon with a scheduled task. If the port is already taken, don't start a second instance.
 
@@ -688,6 +720,7 @@ A deploy script should:
 
 - Use an overlay network such as Tailscale (mesh VPN) to put the instrument PC and its users' computers on one private network, without changing the institutional network or opening ports.
 - Let the service listen on 127.0.0.1 only and expose it to the private network alone, e.g. with `tailscale serve`.
+- A private network is not a permission: by default every device on the tailnet can reach the port, and so can control the instrument. Restrict who and which devices can reach it with Tailscale ACLs. Requests forwarded by `tailscale serve` carry the requester's identity headers (`Tailscale-User-Login`, `Tailscale-User-Name`); write them into the operation log (4.4), so with shared use you know who sent each command. The headers can be trusted only while the service listens on localhost alone (otherwise someone could bypass serve, connect to the port directly and forge them); requests from tagged devices (e.g. a computer dedicated to running agents) carry no identity headers, so log those by device name.
 - Share the data folder read-only with the analysis computers; maintain the PC over SSH with key login.
 - Keep an unattended instrument PC from sleeping or restarting on its own: disable sleep/hibernate and USB power saving, and pause automatic OS updates during long campaigns.
 - Troubleshoot remotely in order, each step once: is the network reachable → is the service process there → does the API answer. If the process is there but the API doesn't answer, don't just kill it: someone may be measuring.
@@ -700,29 +733,33 @@ Quick reference checklist for instrument control software development:
 
 ### Communication Layer
 - [ ] Confirm communication protocol (SCPI / TSP / other)
-- [ ] Obtain instrument programming manual
+- [ ] Obtain instrument programming manual; without it, mark commands written from memory `UNVERIFIED` and add a verification script
 - [ ] Implement connect / disconnect / reset / identify
-- [ ] Implement emergency_off (zero → output off)
-- [ ] Add communication timeout and retry logic
+- [ ] Implement emergency_off (into that device's safe state)
+- [ ] Communication timeouts; retry pure read queries only, read state back after a failed write
 - [ ] Implement error queue query
 - [ ] Context Manager support (`with` statement for safe exit)
+- [ ] All instrument access through one lock (when multithreaded)
 
 ### Safety
-- [ ] Compliance / limit detection
-- [ ] Open circuit detection
-- [ ] Short circuit detection
-- [ ] Absolute safety limits (hard-coded, cannot be overridden by user parameters)
-- [ ] Communication timeout handling
-- [ ] User abort response
+- [ ] Layer 1: before each run, set the instrument's own limits (compliance, source limit, interlock, …) from this run's parameters
+- [ ] Layer 2: software check chain (device limit status / plausibility / absolute limits / communication / user abort)
+- [ ] Layer 3: watchdog (service heartbeat; home-built firmware returns to its safe state on timeout)
+- [ ] Each device's safe state and the multi-device shutdown order written down
+- [ ] Emergency stop acts on one click, no confirmation
 - [ ] Handle instrument output state on program crash
 - [ ] Detect leftover output state on startup
 
 ### Data
 - [ ] `flush()` after every point (cheap, OS cache only); `fsync()` only at close or periodically on the writer thread, never per point or on an acquisition thread
+- [ ] Full precision on disk; units in column names or the file header
 - [ ] Filenames include timestamps, never overwrite
+- [ ] Times in metadata carry the UTC offset; data columns use a monotonic clock plus an anchor
+- [ ] Append-only format during acquisition; convert to HDF5/Parquet after the run if needed
 - [ ] Parameter config saved alongside data files
 - [ ] Metadata (sample ID, description) embedded in data files
 - [ ] Separate files for raw data / cycle summary / event log
+- [ ] Hardware smoke tests (`pytest -m hardware`) kept apart from simulator tests
 
 ### UX
 - [ ] Preset system (built-in + custom + import/export)
@@ -731,7 +768,9 @@ Quick reference checklist for instrument control software development:
 - [ ] Derived information computed in real-time
 - [ ] Pre-flight check panel (parameter summary + self-test + metadata)
 - [ ] Engineering notation display (SI prefixes, 3–4 significant digits)
-- [ ] Flexible numerical input parsing (SI prefix, percentage, scientific notation)
+- [ ] Flexible numerical input parsing (SI prefix, percentage, scientific notation), parsed value echoed with its unit on blur
+- [ ] Text contrast ≥ 4.5:1; units never in the muted color
+- [ ] Abort fixed and visible during a run, never hover-dependent
 - [ ] Runtime parameter protection (read-only vs. mutable)
 - [ ] Critical event notifications (audio / title / push)
 - [ ] UI disconnect doesn't stop experiment
@@ -748,20 +787,23 @@ Quick reference checklist for instrument control software development:
 
 ### Agent Interface
 - [ ] One JSON document on stdout; `ok: false` = refused, not disconnected
+- [ ] State-changing commands carry a request ID, so resending is safe
+- [ ] Simulator by default; writes to the real instrument need an explicit `--live`
 - [ ] Dry run
 - [ ] `wait`: block until the end and print a summary
 - [ ] `peek` / `active` snapshots
 - [ ] Refuse out-of-range values (no clipping); refuse name collisions (no renaming)
 - [ ] Lock critical operations during a measurement
-- [ ] One operation log (with source) + a metadata file per measurement
+- [ ] One operation log (with source and sender) + a metadata file per measurement
 - [ ] Server-side job queue (append/remove while running)
 - [ ] Agent skill released with the software (including recovery rules)
 - [ ] Site rules for shared use
 
 ### Deployment & Remote
-- [ ] Single-file executable + auto-start
+- [ ] Executable (onedir preferred) + auto-start; driver runtime versions in the deployment notes
 - [ ] Deploy script: refuse while busy, back up, roll back
 - [ ] Service listens locally, exposed only over the private network
+- [ ] Tailscale ACLs restrict access; identity headers written to the operation log
 - [ ] Data shared read-only
 - [ ] No sleep, no automatic restarts
 
@@ -781,29 +823,34 @@ Instrument measurements frequently produce special float values: open-circuit re
 # ❌ Will break
 json.dumps({"R": float('inf')})  # Outputs '{"R": Infinity}' — non-standard JSON
 
-# ✅ Approach 1: Sanitize before serialization
-def sanitize_for_json(value):
-    """Replace inf/nan with None or string for safe serialization"""
-    if isinstance(value, float):
-        if math.isinf(value):
-            return None  # or "Infinity" as a string
-        if math.isnan(value):
-            return None
-    return value
-
-# ✅ Approach 2: Custom JSON encoder
+# ❌ A custom JSONEncoder.default() does not help
 class SafeJSONEncoder(json.JSONEncoder):
-    def default(self, obj):
-        if isinstance(obj, float):
-            if math.isinf(obj) or math.isnan(obj):
-                return None
-        return super().default(obj)
+    def default(self, obj):  # only called for types json doesn't know;
+        ...                  # it knows float, so inf/nan never reach default()
+json.dumps({"R": float('inf')}, cls=SafeJSONEncoder)  # still '{"R": Infinity}'
 
-# ✅ Approach 3: Sanitize entire dict
-def sanitize_dict(d):
-    return {k: sanitize_for_json(v) if isinstance(v, (int, float)) else v 
-            for k, v in d.items()}
+# ✅ Sanitize recursively + allow_nan=False
+import json, math
+
+def sanitize(obj):
+    """Replace inf/nan with None, including inside nested dicts, lists and tuples"""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: sanitize(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize(v) for v in obj]
+    return obj
+
+def to_json(obj):
+    # allow_nan=False: any inf/nan that slips through raises ValueError
+    # instead of silently producing invalid JSON
+    return json.dumps(sanitize(obj), allow_nan=False)
 ```
+
+Convert numpy data to Python types first: `.tolist()` for arrays, `.item()` for scalars. `np.float64` subclasses `float` and is handled above; `np.float32` and `np.int64` don't, and `json.dumps` raises `TypeError` on them.
+
+Replacing with `None` loses the difference between "open circuit" and "bad data", so pair it with the root-cause solution below: record the reason in a separate flag field.
 
 **WebSocket push.** If using FastAPI's WebSocket to send JSON, it typically calls `json.dumps` internally. Data must be sanitized before pushing; otherwise the frontend receives invalid JSON and the connection drops.
 
@@ -871,53 +918,67 @@ class Experiment:
         self.current_data["R"] = new_R  # Write
     
     def get_status(self):
-        return self.current_data  # Read — may see a half-written state
+        return self.current_data  # Read — may see an inconsistent state: R from the new point, V from the previous one
 
 # ✅ Pass immutable copies via Queue
 data_queue.put({"R": new_R, "V": V, "I": I, "t": t})  # New dict each time
 ```
 
-`queue.Queue` is thread-safe, but be careful not to pass references to mutable objects through the queue — if you keep modifying the original after putting it in the queue, the receiver sees the mutations too. Pass shallow copies of dicts, or use dataclasses / namedtuples.
+`queue.Queue` is thread-safe, but be careful not to pass references to mutable objects through the queue — if you keep modifying the original after putting it in the queue, the receiver sees the mutations too. Build a new dict each time, or use frozen dataclasses / namedtuples. Note that a shallow copy copies one level only: lists nested inside the dict are still shared, so use `copy.deepcopy` for nested structures, or put only immutable values (numbers, strings, tuples) in them.
 
 ### 7.4 VISA Communication Timing
 
-```python
-# ❌ Sending commands without waiting
-inst.write("smua.source.levelv = 0.5")
-inst.write("smua.source.output = smua.OUTPUT_ON")
-result = inst.query("print(smua.measure.iv())")
-# Instrument may not have settled voltage before measuring
+A TSP instrument executes commands in order, so the measurement can't start before the output is on; the real issue is the settling time after the output turns on. Leave that to the instrument.
 
-# ✅ Add short delay or use OPC after critical operations
+```python
+# ❌ Making up settling time with a host-side sleep
 inst.write("smua.source.levelv = 0.5")
 inst.write("smua.source.output = smua.OUTPUT_ON")
-time.sleep(0.01)  # Give the instrument settling time
-inst.write("waitcomplete()")  # TSP wait command
+time.sleep(0.01)
+inst.write("waitcomplete()")  # sent with write, the host doesn't wait for it; nor is there an overlapped operation to wait for
 result = inst.query("print(smua.measure.iv())")
+
+# ✅ Let the instrument handle settling (attribute names: check the manual)
+inst.write("smua.measure.delay = 0.01")   # wait 10 ms before each measurement
+inst.write("smua.measure.nplc = 1")
+inst.write("smua.source.levelv = 0.5")
+inst.write("smua.source.output = smua.OUTPUT_ON")
+result = inst.query("print(smua.measure.iv())")
+
+# ✅ To confirm earlier commands have completed, synchronize with a query
+inst.query("waitcomplete() print(1)")   # TSP
+inst.query("*OPC?")                     # SCPI
 ```
+
+This is the same principle as "prefer hardware timing to software timing" in 1.8. Also, before Python 3.11, `time.sleep` on Windows has a resolution of about 15.6 ms, so `sleep(0.01)` actually sleeps longer.
 
 Additionally, incorrect VISA timeout settings are the most common source of communication errors. `inst.timeout` too short → false timeouts during legitimate long operations; too long → excessive hang time when something is actually wrong. Recommend 5 seconds as default; temporarily increase for long operations (e.g., large buffer reads).
 
 ### 7.5 File Handle Leaks
 
 ```python
-# ❌ Crash mid-experiment leaves CSV unclosed
-csv_file = open("data.csv", "w")
+# ❌ Manual open: an exception mid-run leaves the file unclosed
+csv_file = open("data.csv", "w", newline="")
 writer = csv.writer(csv_file)
 # ... experiment runs ...
-# Crash → csv_file never closed → data may be lost
 
-# ✅ Approach 1: flush after every row (cheap: it only reaches the OS cache)
-writer.writerow(data)
-csv_file.flush()  # a crash of the program now loses nothing
-# fsync only once, at close: it waits for the physical disk (see 2.10)
+# ✅ with statement + flush every row
+import csv, os
 
-# ✅ Approach 2: Register cleanup with atexit
-import atexit
-atexit.register(csv_file.close)
-
-# ✅ Approach 3: Close in DataStorage.__del__
+with open(path, "w", newline="") as f:
+    writer = csv.writer(f)
+    for point in run_experiment():
+        writer.writerow(point)
+        f.flush()              # cheap: only reaches the OS cache
+    os.fsync(f.fileno())       # once before closing: waits for the physical disk (see 2.10)
 ```
+
+Tell the kinds of "crash" apart:
+- **A Python exception**: `with` closes the file.
+- **The process is killed** (End task in Task Manager, `taskkill /F`) **or a C driver segfaults**: `with`, `atexit` and `__del__` never run. What saves the data then is the per-row `flush()` alone, because the data is already in the operating system's hands.
+- **A power cut**: whatever is still in the OS cache and not yet on disk is lost; only a periodic `fsync()` on the writer thread helps.
+
+Don't rely on `__del__` to close files: Python doesn't guarantee it is ever called.
 
 ### 7.6 Frontend Numerical Precision
 
@@ -927,8 +988,15 @@ JavaScript's Number type is IEEE 754 double-precision float, sufficient in most 
 // ❌ Float comparison
 if (resistance === 4.27) { ... }  // Almost never true
 
-// ✅ 
+// ❌ Absolute tolerance: across 12 decades, 1e-10 is far too loose for pA-level
+//    currents (it equals 100 pA) and far too strict for MΩ-level resistances
 if (Math.abs(resistance - 4.27) < 1e-10) { ... }
+
+// ✅ Relative tolerance
+function isClose(a, b, rel = 1e-9, abs = 0) {
+    return Math.abs(a - b) <= Math.max(rel * Math.max(Math.abs(a), Math.abs(b)), abs);
+}
+if (isClose(resistance, 4.27)) { ... }
 
 // ❌ Display via raw toString
 element.textContent = resistance;  // May show 4.269999999999999
@@ -964,9 +1032,22 @@ function renderLoop() {
 }
 requestAnimationFrame(renderLoop);
 
-// ✅ Cap data point count
+// ✅ Cap the displayed point count (display only; the full data is on disk)
 const MAX_POINTS = 2000;
 if (chart.data.datasets[0].data.length > MAX_POINTS) {
     chart.data.datasets[0].data.splice(0, chart.data.datasets[0].data.length - MAX_POINTS);
 }
 ```
+
+Dropping old points loses the early trend, so it only suits a rolling "recent window" chart. For a chart of the whole run, decimate instead of truncating: Chart.js has a built-in decimation plugin (LTTB; requires a line chart, a linear or time axis, and `parsing: false`). For very large data (hundreds of frames per second over hours), consider a library built for it, such as uPlot.
+
+### 7.8 Serial Ports and Home-Built Devices
+
+- **Arduinos reset when the port opens.** On most Arduino boards, opening the serial port toggles DTR and resets the board, and commands sent in the next second or two are lost. Don't wait with a fixed `sleep`: send the first command only after reading the boot banner (1.8), and check the firmware version from it at the same time.
+- **Line endings**: agree between firmware and host on `\n` or `\r\n`. pyserial's `readline()` ends at `\n`, and always set a `timeout`, or it blocks forever when the device doesn't answer.
+- **USB selective suspend**: Windows can put a long-idle USB serial port into power saving, which shows up as the device suddenly not answering. Turn it off on instrument PCs (see 5.3).
+
+### 7.9 VISA Backends
+
+- With several VISA implementations on one PC (NI-VISA, Keysight IO Libraries, pyvisa-py), which one `pyvisa.ResourceManager()` loads depends on what is installed and may not be what you expect: a different resource list, or an interface that isn't supported. Choose explicitly (`ResourceManager("@ivi")` or `ResourceManager("@py")`) and print the library actually loaded (`rm.visalib`) in the start-up log.
+- pyvisa-py needs no vendor VISA but has limited support for GPIB and some USBTMC devices. Put which backend and version the instrument PC uses in the deployment notes (see 5.1).
