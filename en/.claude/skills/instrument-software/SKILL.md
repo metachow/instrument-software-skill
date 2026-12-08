@@ -1,6 +1,6 @@
 ---
 name: instrument-software
-description: Use this skill whenever the user wants to develop, design, or discuss control software for scientific instruments (SMU, lock-in amplifier, temperature controller, stage, spectrometer, etc.), Python programs communicating with instruments via GPIB/USB/LAN/Serial/PyVISA/SCPI/TSP, experiment automation with real-time feedback control (electromigration, PID, adaptive measurement), or UI/UX design for instrument software. Also trigger when the user mentions LabVIEW replacement, instrument driver, source meter programming, or data acquisition software, even if they don't explicitly say "instrument software."
+description: Use this skill whenever the user wants to develop, design, or discuss control software for scientific instruments (SMU, lock-in amplifier, temperature controller, stage, spectrometer, etc.), Python programs communicating with instruments via GPIB/USB/LAN/Serial/PyVISA/SCPI/TSP, experiment automation with real-time feedback control (electromigration, PID, adaptive measurement), UI/UX design for instrument software, coordinating several devices (NI-DAQmx, mass flow controllers, Arduino and other home-built hardware, proprietary devices that only ship with vendor software), letting an AI agent operate an instrument safely through REST/CLI, or packaging, deploying and remotely operating (Tailscale) instrument software. Also trigger when the user mentions LabVIEW replacement, instrument driver, source meter programming, data acquisition software, reverse-engineering a proprietary protocol, or lab automation, even if they don't explicitly say "instrument software."
 ---
 
 # Skill: Instrument Control Software Development
@@ -13,6 +13,9 @@ Trigger when the user requests development, design, or discussion of:
 - Experiment automation requiring real-time feedback control (electromigration, PID control, adaptive measurement, etc.)
 - UI/UX design for instrument software
 - Instrument communication using PyVISA, SCPI, TSP
+- Coordinating devices from different sources (commercial DAQ, proprietary-protocol devices, home-built Arduino hardware)
+- Letting an AI agent operate an instrument: REST/CLI interface, dry run, waiting for completion, operation log, an agent-facing skill
+- Packaging, deployment, remote access and shared use of instrument software
 
 ## Detailed Reference
 
@@ -42,6 +45,30 @@ Instrument Driver Layer (driver) — standalone reusable package
 6. User abort command
 
 Must implement `emergency_off()`: zero output → turn off, as the fastest safe shutdown path.
+
+## Several Clients / Several Devices: Make It a Service (playbook 1.6–1.8)
+
+- With several clients (web + CLI + agent), several devices, or remote use, turn the experiment-logic layer into a long-running service: the single source of truth, commands serialized under a lock; the web UI uses WebSocket, CLI/agents use REST, both through one command dispatch; state changes broadcast to every client.
+- The receive thread only parses and enqueues; disk writes go to a dedicated writer thread with periodic flushes — never fsync on the receive thread. On Windows the service raises its own process priority.
+- Three kinds of hardware: commercial devices via official libraries; proprietary devices by recording the vendor software's traffic, checking it against the spec and replay-testing; home-built devices with a line-based text protocol (a reply for every command, a versioned boot banner, `?` for full state).
+- Find devices by hardware identity (VID:PID, serial number, `*IDN?`), not hard-coded COM ports or device names; check them against the configuration at start-up.
+- Prefer hardware timing to software timing; presets store the whole recipe; every device has a simulator (`--mock`).
+
+## Letting an AI Agent Operate the Instrument (playbook section 4)
+
+- CLI: one JSON document on stdout, notes on stderr; `ok: false` = the command was refused, not a lost connection; on a timed-out reply, check the state, don't resend.
+- Endpoints: `status`, `active` (full recipe), `peek` (latest frame), `start --dry-run`, `wait` (block until done and summarize, instead of polling), `activity` (operation log), `version` (including whether it is a simulator).
+- Guardrails in the service: refuse out-of-range values (no clipping); refuse name collisions (no renaming); lock programs and channel switching during a run.
+- Traceability: one operation log (web vs. REST source + device events); a metadata file for every measurement.
+- Batches run in a server-side job queue (append/remove while running), never chained by client-side scripts.
+- Write an agent-facing operating skill, released with the software at the same version, with recovery rules: read `error` first, reconnect only the device that dropped, don't touch unrelated devices, never retry in a loop.
+- Shared use: site rules (data ownership, never interrupt others); autonomous decisions: rules authorized in advance + boundaries + human review.
+
+## Deployment & Remote Operation (playbook section 5)
+
+- Single-file executable + launcher + auto-start via a scheduled task; one source for the version number.
+- Deploy script: refuse while busy, back up first, roll back on failure, install the matching agent skill.
+- A private network such as Tailscale: the service listens locally and is exposed only over it; data shared read-only; SSH key login for maintenance; no sleep and no update-driven restarts.
 
 ## UX Core Principles
 
@@ -110,8 +137,9 @@ Dual font system: monospace (IBM Plex Mono / JetBrains Mono) for all numerical d
 
 ## Data Safety
 
-- Flush periodically (e.g., every N points or every few seconds) rather than per-point, to avoid excessive disk writes that can cause errors
-- Filenames include timestamps, never overwrite
+- Flush periodically (e.g., every N points or every few seconds), on a dedicated writer thread, so writing never holds up acquisition
+- Filenames include timestamps, never overwrite; when called by a script or agent, refuse a name collision outright
+- With shared use, one data folder per person
 - Parameter JSON saved alongside data files
 - Metadata (sample ID, description) stored with data
 - On startup, detect and safely handle leftover instrument output state
@@ -128,6 +156,8 @@ Read literature / manuals → Discuss & confirm requirements → Write Spec (int
 → Frontend: design brief + HTML prototype → Implement
 ```
 
-Development order: Driver → Config → Safety → Algorithm (Mock first) → Storage → Analysis → UI → Integration
+Development order: Driver → Config → Safety → Algorithm (Mock first) → Storage → Analysis → UI → Integration. Every driver gets a simulator.
+
+Develop while using: when use exposes a problem, fix it and write the lesson into comments, docs and the agent skill — and, if it is general, back into the playbook; rewrite or delete a stale CLAUDE.md.
 
 **Critical**: The driver layer must be manually tested on real hardware. Communication protocol (SCPI / TSP / proprietary) must be confirmed and referenced from the manual before writing the driver.

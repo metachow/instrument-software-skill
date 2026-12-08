@@ -1,6 +1,11 @@
 # Instrument Control Software Development Playbook
 
-This document summarizes a complete methodology for developing scientific instrument control software in Python, covering architecture design, UX principles, error-prevention mechanisms, and AI-assisted development workflows. Derived from the development of an iFBEM (electromigration nanogap fabrication) control application, but the principles apply to all instrument control software — SMUs, lock-in amplifiers, temperature controllers, translation stages, spectrometers, etc.
+This document summarizes a complete methodology for developing scientific instrument control software in Python, covering architecture design, UX principles, error-prevention mechanisms, AI-assisted development workflows, how to let an AI agent operate an instrument safely, and how to deploy to a shared, remotely used instrument PC. It is derived from two projects:
+
+- **iFBEM** (electromigration nanogap fabrication): one source meter, millisecond-scale real-time feedback control;
+- **iMSS** (gas-sensing measurement platform): a sensor with a proprietary protocol + mass flow controllers driven by an NI DAQ + a home-built Arduino selector valve; several devices in concert, shared by several people, run remotely and operated by AI agents.
+
+The principles apply to all instrument control software — SMUs, lock-in amplifiers, temperature controllers, translation stages, spectrometers, gas/liquid flow systems, etc.
 
 ---
 
@@ -65,6 +70,7 @@ This allows the same driver to be reused across completely different experiment 
 - Use PyVISA for VISA communication; supports GPIB/USB/LAN/Serial
 - Validate the format of every `query()` response; add retry logic
 - Set reasonable communication timeouts (typically 3–10 seconds)
+- Never hard-code device addresses: COM port numbers, VISA resource names and DAQ device names can all change after a replug, a device swap or a reboot. Find devices by hardware identity (USB VID:PID, serial number, `*IDN?`), and at start-up compare the devices actually detected with the configuration; on a mismatch, fail with a clear message instead of connecting to the wrong device
 
 ### 1.4 Real-Time Feedback Control Pattern
 
@@ -122,6 +128,66 @@ The emergency stop must be the fastest-responding path in the system. Two implem
 **Approach B: threading.Event + direct call.** The UI sets an Event flag and simultaneously calls `smu.emergency_off()` directly across threads. Pros: near-instantaneous response. Cons: cross-thread instrument access; requires emergency_off to be thread-safe (usually is, since it only sends one command). Suitable when cycle time is long or the sample is sensitive.
 
 Recommendation: start with Approach A; switch to Approach B if testing reveals unacceptable response latency.
+
+### 1.6 From "a Program" to "a Service": One Source of Truth
+
+Three-layer separation is enough for "one instrument + one UI". As soon as any of the following applies, turn the experiment-logic layer into a long-running service process:
+
+- there are several clients: a web UI, a command line, an AI agent;
+- several devices must act in concert;
+- the instrument is used remotely or by several people.
+
+```
+Browser ───── WebSocket ─┐                                  ┌─ Device A driver
+                         ├─→ one command dispatch ─→ service ┼─ Device B driver
+CLI / AI agent ── REST ──┘                                  └─ Device C driver
+        ↑                                            │
+        └────────── state / data broadcast ←─────────┘
+```
+
+Design points:
+
+- The service owns every device connection and the measurement state; it is the single source of truth. No other program touches the devices directly.
+- WebSocket and REST are just two transports over the same command-dispatch function, so both behave identically.
+- Every command runs under a lock inside the service object, one at a time: two clients (say, a person and an agent) never race for the same device.
+- Every state change is broadcast to all connected clients: a person in the web UI sees live what the agent did, and vice versa.
+- Commands may block on device I/O; run them in a thread pool so the event loop stays responsive.
+- A client disconnecting does not affect the measurement; on reconnect it receives the complete current state.
+- Besides "is it measuring", expose "the complete recipe now running" (resolved parameters, programs, sample/channel names), so any client can confirm what is happening on the bench.
+
+### 1.7 Never Stall the Acquisition Thread
+
+With high-rate streaming acquisition (e.g. hundreds of frames per second over a USB virtual serial port), the receive thread must keep draining the device. If it stops for a few hundred milliseconds, the device's transmit buffer fills up; some devices then wedge and only a power cycle recovers them.
+
+- The receive thread does one thing: parse the data and put ready-made messages on a queue. File writing, network broadcast and computation belong to other threads.
+- Disk writes go to a dedicated writer thread that flushes periodically; never flush or fsync on the receive thread (one fsync can block for tens to hundreds of milliseconds).
+- Thread → asyncio: the receive thread only appends to a buffer, which the event loop drains in batches for broadcast (`call_soon_threadsafe` or a timer task). The receive thread itself never awaits and never does I/O.
+- On Windows, have the service raise its own process priority at start-up rather than relying on someone setting it in Task Manager (lost on every restart).
+- Diagnosing "random hangs": rule causes out one by one with controlled comparisons (with vs. without disk writes, with vs. without UI, one device vs. several). Look at the software first; don't jump to hardware or EMI explanations.
+
+### 1.8 Integrating and Coordinating Different Kinds of Hardware
+
+The hardware on one experimental platform usually comes from three kinds of sources, each integrated differently:
+
+| Kind | Example | How to integrate |
+|------|---------|------------------|
+| Standard commercial | NI DAQ, SCPI instruments | Official libraries (nidaqmx, PyVISA); write the driver from the programming manual |
+| Closed / proprietary | A sensor that only ships with the vendor's GUI | Even with a protocol document, verify it: operate the instrument with the vendor software while recording all traffic (serial monitor, USB capture) and compare byte by byte; keep the recording as a test fixture for offline replay tests |
+| Home-built | Arduino + servos / relays | Define a simple line-based text protocol; keep firmware and host driver in the same repository and change them together |
+
+Protocol advice for home-built devices:
+
+- One command per line; every command gets a definite reply, sent only once the action is complete.
+- On power-up, print a boot banner with a version number, so the host can confirm it reached the right device and a matching firmware.
+- Provide a command that reports the full state (e.g. `?`), so the host can restore its view after a reconnect.
+
+Coordinating several devices:
+
+- Only the service object (1.6) orchestrates timing across devices; drivers never call each other.
+- Prefer hardware timing to software timing: e.g. let the DAQ output a flow waveform on its own hardware clock, and have the software only start it and read it back. Accumulated `sleep` error becomes obvious over a multi-hour run.
+- Record data from all devices against one time base (or keep each device's timestamps plus how they align); when saved to separate files, give the files matching names.
+- A preset stores the whole recipe: acquisition settings + each device's program + channel/sample names, so one load reproduces the entire experiment.
+- Every device gets a simulator (see 3.6).
 
 ---
 
@@ -423,8 +489,9 @@ Immutable parameter inputs become read-only with a grayed-out background. Mutabl
 
 **Never lose data.** This is the non-negotiable baseline for instrument software.
 
-- Flush data to disk periodically (e.g., every N points or every few seconds) rather than per-point. Per-point flushing at high acquisition rates causes excessive disk writes that can trigger I/O errors. Choose a flush interval appropriate to your acquisition rate; a crash loses at most the data points since the last flush.
-- Filenames include timestamps; never overwrite existing files. On name collision, auto-append a suffix.
+- Flush data to disk periodically (e.g., every N points or every few seconds) rather than per-point; at high acquisition rates, do the writing on a dedicated writer thread, never on the receive thread (see 1.7). A per-point flush (especially fsync) can block for tens to hundreds of milliseconds and hold up acquisition. Choose a flush interval appropriate to your acquisition rate; a crash loses at most the data points since the last flush.
+- Filenames include timestamps; never overwrite existing files. On a name collision: an interactive UI may auto-append a suffix; when called by a script or an agent, refuse and say why (see 4.3), and let the caller choose a new name or an explicit overwrite.
+- When several people share one instrument, each person's data goes into their own folder (given as an absolute path), never into the data root or someone else's folder.
 - Automatically save a complete parameter configuration (preset name, all parameter values, metadata) as a JSON file in the same directory as the data files, ensuring reproducibility.
 - Data files should be split into three: raw data (every measurement point), sweep/cycle summary (one entry per sweep), event log (threshold triggers, compliance events, user actions).
 
@@ -489,7 +556,7 @@ Recommended order (from independent to dependent):
 8. Frontend UI
 9. Integration entry point
 
-Test each module independently before proceeding to the next. The driver layer must be manually tested on real instrument hardware — never rely solely on AI running mocks.
+Test each module independently before proceeding to the next. The driver layer must be manually tested on real instrument hardware — never rely solely on AI running mocks. Whenever a device driver is finished, write its simulator alongside it (see 3.6).
 
 ### 3.5 Frontend Development Strategy
 
@@ -500,9 +567,122 @@ Test each module independently before proceeding to the next. The driver layer m
 
 Both the design brief and the HTML prototype are essential: the brief describes intent and rules; the prototype shows the visual result.
 
+### 3.6 A "Fake Instrument" for Every Device
+
+- Write a simulator for every device, with the same interface as the real driver; one server flag (e.g. `--mock`) runs the whole stack on simulators, with exactly the same message format as on real hardware.
+- Uses: frontend development, automated tests, demos, and letting an AI agent practise — none of which ties up the real instrument or can break anything.
+- The simulator's data may be synthetic, but its state machine must be real: connect/disconnect, start/stop, error flags, refusing invalid requests.
+- Document how the simulator differs from the real device and how to tell which one you are talking to (e.g. the version endpoint returns `mock: true`), so simulator behaviour is never mistaken for the instrument's.
+- For proprietary-protocol devices, use traffic recorded on the real device for replay tests (see 1.8): the parser must decode it exactly, and every change must pass this first.
+
+### 3.7 Develop While Using: Write the Lessons Back
+
+Once the software is in use, development and use alternate.
+
+- When use exposes a problem, fix it and write down *why*: in code comments and docs, in the agent's skill (see 4.6), and — if it is general — back into this playbook.
+- Every fix gets a test, to prevent regressions.
+- CLAUDE.md describes the current state only. A CLAUDE.md written during early development tends to go stale quickly, and stale guidance is worse than none: rewrite or delete it promptly, and move what stays true into the skill or the docs.
+
 ---
 
-## 4. Technical Checklist
+## 4. Letting an AI Agent Operate the Instrument
+
+Once there is a service interface (1.6), an AI agent can operate the instrument like a lab member: start runs, monitor them, read data, analyse it and decide what to do next. But mistakes on a real instrument are costly (samples, gas lines, someone else's run), so the interface must be designed for callers that are not people.
+
+### 4.1 Output Conventions for the Command-Line Tool
+
+- Each command prints exactly one JSON document on stdout (pure ASCII when piped); notes and progress go to stderr. An agent can parse the output directly, unpolluted by messages.
+- Every reply has an `ok` field. `ok: false` means **this command was refused**, with the reason in `error`; it does not mean the device is disconnected. Only `connected` in the status reply says that.
+- Mark replies that timed out (e.g. `timed_out: true`): the command may well have succeeded, so check the state instead of resending.
+- Let an environment variable select the server, and say on stderr which server is in use (a local simulator or the real instrument remotely).
+- Also document the REST API, so an agent can call it directly when the CLI is unavailable.
+
+### 4.2 Endpoints Built for Agents
+
+| Endpoint | Purpose |
+|----------|---------|
+| `version` | Software version, and whether this is a simulator |
+| `status` | Connected, measuring, error flags |
+| `active` | The complete recipe now running, not just "measuring" |
+| `peek` | Snapshot of the latest frame: per-channel readings, elapsed time, seconds since the last frame (is data still flowing?) |
+| `start --dry-run` | Runs exactly the checks a real start runs and returns duration, file name and warnings, without touching the devices. Distinguishes "the request itself is wrong" from "it can't start right now" (e.g. someone else is measuring) |
+| `wait` | Blocks until the measurement or job queue ends, then prints one summary: outcome, files written, the last device events. Exit codes distinguish normal end, link lost and timeout. Run in the background, it replaces polling |
+| `activity` | The operation log (see 4.4) |
+
+### 4.3 Guardrails Live in the Service
+
+- Refuse out-of-range values; never silently clip them or substitute the "nearest valid value". Changing a parameter changes the experiment, and that decision belongs to a person.
+- Refuse a file-name collision; never rename automatically. Overwriting needs an explicit flag.
+- While a measurement runs, lock the operations that would alter it: rewriting a device program, switching the sample channel, disconnecting a device.
+- Validate programs and recipes in the service, and also ship an offline validator (total duration, limit checks). Before any long unattended run: validate offline, then dry-run.
+- These rules apply equally to the web UI and to agents. Put guardrails in the service, not only in the agent's prompt.
+
+### 4.4 Traceability
+
+- One operation log: every command (source — web UI or REST — parameters, success or refusal) and every device event (connect, start, end, error) on a single timeline, persisted to a file. When something unexpected happens, read it first.
+- Every measurement writes a metadata file by default (configuration, device programs, sample/channel names, operator, run summary), named after the data file and stored next to it.
+
+### 4.5 Long Jobs Belong on the Server
+
+- Run batches through a server-side job queue: each job carries its own device programs and duration, and the server runs them in order. Allow appending jobs and removing jobs that have not started while the queue runs.
+- Don't chain runs with a client-side script that "waits for one to end, then starts the next": when the client drops, is killed or is started twice, it races the server to start a measurement.
+
+### 4.6 Write an Operating Skill for the Agent
+
+- Write an agent-facing skill for the instrument: check the state before any action; a command cheat sheet; program formats; what each error means; when to stop and ask a person.
+- Package and release the skill together with the software, at the same version; install it whenever the software is deployed, so agents on the remote PC stay in step with the app.
+- Spell out recovery rules:
+  1. Read `error` first. A refused request gets the same refusal on every retry; change the request or the state it names.
+  2. Reconnect only when the status says the link is down, and only the device that dropped.
+  3. Never operate one device to "fix" another (e.g. toggling valves over a sensor problem interrupts gas flow to the sample).
+  4. Never put a recovery sequence in a retry loop: try once; if it doesn't clear, stop and report `error`, the status and the operation log.
+- Real incidents and their lessons, written into the skill, work better than abstract rules.
+
+### 4.7 Several People, One Instrument
+
+Put site rules on the instrument PC (e.g. that machine's CLAUDE.md), which every agent working on that PC, or connecting to it remotely, must follow:
+
+- Data ownership: one data folder per person, given as an absolute path; never write into, move or delete other people's files; when unsure whose data a run is, ask.
+- If a measurement or job queue is running, report who is running what; don't stop, restart or change anything.
+- What is specific to this PC: how the software starts, which device is on which port, the order in which to troubleshoot.
+
+### 4.8 Letting the Agent Make Experimental Decisions
+
+- One experimental loop: design → offline validation + dry run → run → `wait` → analyse → decide the next step.
+- Authorize in advance with explicit rules, e.g. "if a channel has not reached steady state within the exposure window (fitted t95 longer than the window), extend the exposure to t95 and rerun without asking". Anything not authorized (changing samples or concentrations, touching other people's data) must be asked first.
+- Every autonomous decision leaves a note: the evidence (data and criterion), what changed, whether the result now passes — for a person to review.
+- Schedule a routine control sample (e.g. first in every batch) and have the agent compare it with history automatically, to confirm the instrument has not changed before interpreting sample data.
+
+---
+
+## 5. Deployment and Remote Operation
+
+### 5.1 Packaging and Start-Up
+
+- Package as a single-file executable (e.g. PyInstaller) with a small launcher window, so PCs without Python can run it.
+- Keep the version number in one place (e.g. a VERSION file) and stamp it into the app and the frontend at build time.
+- On an unattended instrument PC, start the service at logon with a scheduled task. If the port is already taken, don't start a second instance.
+
+### 5.2 Updating Safely
+
+A deploy script should:
+
+- refuse to update while a measurement or job queue is running;
+- back up the current version first, confirm through the version endpoint that the new version is running, and roll back automatically on failure;
+- replace program files only, never data, presets or user files;
+- install the agent skill that matches the new version (see 4.6).
+
+### 5.3 Remote Access
+
+- Use an overlay network such as Tailscale (mesh VPN) to put the instrument PC and its users' computers on one private network, without changing the institutional network or opening ports.
+- Let the service listen on 127.0.0.1 only and expose it to the private network alone, e.g. with `tailscale serve`.
+- Share the data folder read-only with the analysis computers; maintain the PC over SSH with key login.
+- Keep an unattended instrument PC from sleeping or restarting on its own: disable sleep/hibernate and USB power saving, and pause automatic OS updates during long campaigns.
+- Troubleshoot remotely in order, each step once: is the network reachable → is the service process there → does the API answer. If the process is there but the API doesn't answer, don't just kill it: someone may be measuring.
+
+---
+
+## 6. Technical Checklist
 
 Quick reference checklist for instrument control software development:
 
@@ -545,13 +725,41 @@ Quick reference checklist for instrument control software development:
 - [ ] UI disconnect doesn't stop experiment
 - [ ] Operation logging
 
+### Multiple Devices & Service
+- [ ] Long-running service as the single source of truth; commands serialized under a lock
+- [ ] Web UI (WebSocket) and CLI/agent (REST) share one command dispatch
+- [ ] State changes broadcast to all clients
+- [ ] Receive thread only parses and enqueues; disk writes on a separate thread
+- [ ] Devices found by hardware identity and checked against the configuration at start-up
+- [ ] Hardware timing wherever possible
+- [ ] A simulator for every device; one flag switches the whole stack to simulation
+
+### Agent Interface
+- [ ] One JSON document on stdout; `ok: false` = refused, not disconnected
+- [ ] Dry run
+- [ ] `wait`: block until the end and print a summary
+- [ ] `peek` / `active` snapshots
+- [ ] Refuse out-of-range values (no clipping); refuse name collisions (no renaming)
+- [ ] Lock critical operations during a measurement
+- [ ] One operation log (with source) + a metadata file per measurement
+- [ ] Server-side job queue (append/remove while running)
+- [ ] Agent skill released with the software (including recovery rules)
+- [ ] Site rules for shared use
+
+### Deployment & Remote
+- [ ] Single-file executable + auto-start
+- [ ] Deploy script: refuse while busy, back up, roll back
+- [ ] Service listens locally, exposed only over the private network
+- [ ] Data shared read-only
+- [ ] No sleep, no automatic restarts
+
 ---
 
-## 5. Common Pitfalls & Debugging Notes
+## 7. Common Pitfalls & Debugging Notes
 
 Real bugs encountered repeatedly during instrument control software development, organized by category.
 
-### 5.1 Special Float Values (inf / nan / -0.0)
+### 7.1 Special Float Values (inf / nan / -0.0)
 
 Instrument measurements frequently produce special float values: open-circuit resistance = `float('inf')` (voltage ÷ zero current), possible `nan` from short circuits, negative zero `-0.0`, etc. These work fine within Python arithmetic but cause cascading issues during serialization and transmission.
 
@@ -604,7 +812,7 @@ else:
 
 Then handle `inf`/`nan` uniformly in the serialization layer, rather than scattering handling logic across every consumer of the data.
 
-### 5.2 Instrument Response Parsing
+### 7.2 Instrument Response Parsing
 
 Instrument response strings frequently deviate from expectations:
 
@@ -637,7 +845,7 @@ is_compliance = result == "true"  # Misses "1.0"
 is_compliance = result.strip().lower() in ("true", "1", "1.0")
 ```
 
-### 5.3 Inter-Thread Data Races
+### 7.3 Inter-Thread Data Races
 
 When the measurement thread and UI thread (or WebSocket handler) share data:
 
@@ -659,7 +867,7 @@ data_queue.put({"R": new_R, "V": V, "I": I, "t": t})  # New dict each time
 
 `queue.Queue` is thread-safe, but be careful not to pass references to mutable objects through the queue — if you keep modifying the original after putting it in the queue, the receiver sees the mutations too. Pass shallow copies of dicts, or use dataclasses / namedtuples.
 
-### 5.4 VISA Communication Timing
+### 7.4 VISA Communication Timing
 
 ```python
 # ❌ Sending commands without waiting
@@ -678,7 +886,7 @@ result = inst.query("print(smua.measure.iv())")
 
 Additionally, incorrect VISA timeout settings are the most common source of communication errors. `inst.timeout` too short → false timeouts during legitimate long operations; too long → excessive hang time when something is actually wrong. Recommend 5 seconds as default; temporarily increase for long operations (e.g., large buffer reads).
 
-### 5.5 File Handle Leaks
+### 7.5 File Handle Leaks
 
 ```python
 # ❌ Crash mid-experiment leaves CSV unclosed
@@ -687,7 +895,7 @@ writer = csv.writer(csv_file)
 # ... experiment runs ...
 # Crash → csv_file never closed → data may be lost
 
-# ✅ Approach 1: Periodic flush (not per-row, to avoid I/O errors at high acquisition rates)
+# ✅ Approach 1: Periodic flush (not per-row; at high rates write on a dedicated writer thread, see 1.7)
 writer.writerow(data)
 if row_count % flush_interval == 0:
     csv_file.flush()  # Periodically ensure written to disk
@@ -699,7 +907,7 @@ atexit.register(csv_file.close)
 # ✅ Approach 3: Close in DataStorage.__del__
 ```
 
-### 5.6 Frontend Numerical Precision
+### 7.6 Frontend Numerical Precision
 
 JavaScript's Number type is IEEE 754 double-precision float, sufficient in most cases. But watch out:
 
@@ -717,7 +925,7 @@ element.textContent = resistance;  // May show 4.269999999999999
 element.textContent = formatValue(resistance, "Ω");
 ```
 
-### 5.7 Chart.js Performance
+### 7.7 Chart.js Performance
 
 Chart.js slows down with large real-time datasets:
 

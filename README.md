@@ -1,17 +1,23 @@
 # Instrument Software Development Skill for Claude Code
 
-A Claude Code custom skill that provides architecture guidelines, UX design principles, safety patterns, and AI-assisted workflow for developing scientific instrument control software in Python.
+A Claude Code custom skill that provides architecture guidelines, UX design principles, safety patterns, AI-assisted workflow, and patterns for letting AI agents operate instruments, for developing scientific instrument control software in Python.
 
-Covers: SMU, lock-in amplifier, temperature controller, translation stage, spectrometer, and any instrument communicating via GPIB/USB/LAN/Serial using PyVISA/SCPI/TSP.
+Covers: SMU, lock-in amplifier, temperature controller, translation stage, spectrometer, NI DAQ / mass flow controllers, home-built Arduino hardware, proprietary devices that only ship with vendor software, and any instrument communicating via GPIB/USB/LAN/Serial using PyVISA/SCPI/TSP.
+
+Distilled from two projects: a single-SMU electromigration control app (iFBEM) and a multi-device gas-sensing platform shared by several people, run remotely and operated by AI agents (iMSS).
 
 ## What's included
 
 - **Three-layer architecture** (Driver → Experiment Logic → UI) with queue decoupling
 - **Safety check chain** executed after every measurement point
 - **UX design system** — layout, color, typography, validation, and numerical display conventions
-- **Data safety** — per-point flush, timestamped files, parameter binding
+- **Data safety** — periodic flush on a dedicated writer thread, timestamped files, parameter binding
 - **Common pitfalls** — float serialization, VISA timing, thread safety, Chart.js performance
-- **AI-assisted development workflow** — from spec to implementation
+- **Service architecture** — one long-running service as the single source of truth for web UI, CLI and AI agents; acquisition threads that never stall
+- **Multi-device integration** — commercial, proprietary (reverse-engineered) and home-built hardware under one coordinator; a simulator for every device
+- **AI agent operation** — agent-friendly CLI/REST conventions, dry run, `wait`, server-side guardrails, operation log, job queue, an operating skill shipped with the app, shared-use rules, autonomous experimental decisions within agreed bounds
+- **Deployment & remote operation** — single-file executable, safe deploys with rollback, Tailscale, unattended instrument PCs
+- **AI-assisted development workflow** — from spec to implementation, and writing lessons back as the software is used
 
 ## Installation
 
@@ -60,6 +66,8 @@ In Claude Code, the skill triggers automatically when you discuss instrument con
 - "Design the UI for an electromigration control app"
 - "Set up the safety check chain for my SMU experiment"
 - "What's the best way to handle real-time data from a lock-in amplifier?"
+- "Let Claude run overnight measurements on my rig safely"
+- "My sensor only works with the vendor's software — how do I talk to it from Python?"
 
 ## Languages
 
