@@ -146,15 +146,18 @@ Dual font system: monospace (IBM Plex Mono / JetBrains Mono) for all numerical d
 
 ## AI-Assisted Development Workflow
 
-**When used in Chat (claude.ai web):** Output documentation only — CLAUDE.md, project Spec (module interfaces, algorithm pseudocode, data formats), design briefs. Do not output code; leave implementation to Claude Code.
-
-**When used in Claude Code:** Follow this development flow:
+**Work out where you are first.** In Claude Code you can read and write the project's files and run commands. In claude.ai (web chat) you only have the conversation, uploaded files and Project attachments: you cannot run code or reach the instrument. The two split the work:
 
 ```
-Read literature / manuals → Discuss & confirm requirements → Write Spec (interfaces + pseudocode + data formats)
-→ CLAUDE.md pointing to Spec + manuals → Develop module by module → Test each module
-→ Frontend: design brief + HTML prototype → Implement
+claude.ai     discuss architecture, gather papers/manuals → Spec + CLAUDE.md
+Claude Code   build the backend from the Spec, module by module, testing each
+claude.ai     meanwhile: design brief + HTML prototype for the frontend
+Claude Code   implement the frontend from the prototype, integrate, test on the instrument
 ```
+
+- **In claude.ai:** produce documents and prototypes, not production code: the Spec (module interfaces, pseudocode, data formats, the API and message formats between service and UI), CLAUDE.md, the design brief, and an HTML prototype whose mock data follows the Spec's formats. Write each as a file ready to drop into the repo and say where it goes (e.g. `docs/spec.md`). When a decision changes, update the Spec, not only the chat.
+- **In Claude Code:** start from CLAUDE.md, the Spec and the manuals. Don't redesign the architecture on your own: if the Spec is wrong or incomplete, stop and propose the change. Keep the Spec in step with the code. When the frontend work in claude.ai needs the backend as it now is, write a short handover (endpoints, message formats, state fields) for the user to take back.
+- With only one of the two, run the whole flow there, in the same order.
 
 Development order: Driver → Config → Safety → Algorithm (Mock first) → Storage → Analysis → UI → Integration. Every driver gets a simulator.
 

@@ -507,22 +507,32 @@ Immutable parameter inputs become read-only with a grayed-out background. Mutabl
 
 ## 3. AI-Assisted Instrument Software Development Workflow
 
-### 3.1 Overall Process
+### 3.1 Overall Process: claude.ai Designs, Claude Code Builds
 
-**When used in Chat (claude.ai web):** Output documentation only — CLAUDE.md, project Spec (module interfaces, algorithm pseudocode, data formats), design briefs. Do not output code; leave implementation to Claude Code.
+**Work out where you are first.** In Claude Code you can read and write the project's files and run commands. In claude.ai (web chat) you only have the conversation, uploaded files and Project attachments: you cannot run the code or reach the instrument. A project moves between the two:
 
-**When used in Claude Code:** Follow this development flow:
+| Step | Where | What comes out |
+|---|---|---|
+| 1. Discuss the architecture; gather papers, instrument manuals, protocol documents, existing scripts | claude.ai | Decisions: hardware configuration, sample parameters, algorithm, safety conditions |
+| 2. Write the documents | claude.ai | Spec (3.2), CLAUDE.md (3.3), development checklist |
+| 3. Build the backend module by module from the Spec (3.4) | Claude Code | Drivers, simulators, logic, storage, service, tests |
+| 4. Meanwhile, polish the frontend (3.5) | claude.ai (+ Claude Design) | Design brief + HTML prototype with mock data |
+| 5. Implement the frontend from the prototype and integrate it | Claude Code | A working UI wired to the service |
+| 6. Test communication and safety on the real instrument | Claude Code + a person | Drivers confirmed on hardware |
 
-```
-1. Read reference papers / instrument manuals → extract experiment algorithms and instrument commands
-2. Discuss and confirm with AI: hardware configuration, sample parameters, algorithm details, safety conditions
-3. AI generates a complete project Spec (module interfaces, algorithm pseudocode, data formats)
-4. Write CLAUDE.md pointing to Spec + instrument manuals
-5. Develop module by module using Claude Code; test each module independently
-6. Frontend design: AI produces design brief + HTML prototype → Claude Design refines high-fidelity mockup
-7. Claude Code implements the frontend from the approved design
-8. Manually test instrument communication and safety logic on real hardware
-```
+**In claude.ai:**
+- Produce documents and prototypes, not production code.
+- Write each document as a file ready to drop into the repo, and say where it goes (`CLAUDE.md`, `docs/spec.md`, `docs/design-brief.md`, `prototype/index.html`).
+- The prototype's mock data follows the Spec's data and message formats, so wiring it to the real service changes no field names.
+- When a decision changes, update the Spec, not only the conversation: Claude Code reads the files, not the chat.
+
+**In Claude Code:**
+- Start from CLAUDE.md, the Spec and the manuals; check that they exist before writing code.
+- Do not redesign the architecture on your own. If the Spec is wrong or incomplete, stop, explain, and propose the change for the user to approve.
+- Keep the Spec in step with the code.
+- When the frontend work in claude.ai needs the backend as it now is, write a short handover (endpoints, message formats, state fields) for the user to take back.
+
+With only one of the two, run the whole flow there, in the same order.
 
 ### 3.2 Writing the Project Spec
 
@@ -559,6 +569,8 @@ Recommended order (from independent to dependent):
 Test each module independently before proceeding to the next. The driver layer must be manually tested on real instrument hardware — never rely solely on AI running mocks. Whenever a device driver is finished, write its simulator alongside it (see 3.6).
 
 ### 3.5 Frontend Development Strategy
+
+This runs in claude.ai while Claude Code builds the backend (3.1); only the last step happens in Claude Code.
 
 - First, have AI generate a design brief (color system, typography, layout, component specs, interaction details)
 - Then have AI generate an HTML prototype with mock data

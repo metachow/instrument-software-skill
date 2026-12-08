@@ -17,11 +17,13 @@ Distilled from two projects: a single-SMU electromigration control app (iFBEM) a
 - **Multi-device integration** — commercial, proprietary (reverse-engineered) and home-built hardware under one coordinator; a simulator for every device
 - **AI agent operation** — agent-friendly CLI/REST conventions, dry run, `wait`, server-side guardrails, operation log, job queue, an operating skill shipped with the app, shared-use rules, autonomous experimental decisions within agreed bounds
 - **Deployment & remote operation** — single-file executable, safe deploys with rollback, Tailscale, unattended instrument PCs
-- **AI-assisted development workflow** — from spec to implementation, and writing lessons back as the software is used
+- **AI-assisted development workflow** — claude.ai for architecture, the Spec and the frontend prototype; Claude Code for implementation and integration, with handovers in both directions; writing lessons back as the software is used
 
 ## Installation
 
 Choose one language version (`en/` or `cn/`), then follow the instructions for your environment.
+
+The recommended workflow uses both: discuss the architecture and write the Spec in claude.ai, build in Claude Code, and polish the frontend in claude.ai meanwhile. Install the skill in both; it tells each one its role.
 
 ### Claude Code (CLI / Desktop / Web App)
 
