@@ -24,9 +24,10 @@ The full methodology is in `instrument_software_playbook.md` (same directory). T
 | Several clients or devices, turning it into a service | 1.6–1.8, 3.6 (simulators) |
 | UI design and frontend | 2.1–2.9, 7.6, 7.7 |
 | Data storage and crash recovery | 2.10–2.11, 7.1, 7.5 |
-| Letting an AI agent operate the instrument | Section 4 |
+| Letting an AI agent operate the instrument, writing the operating skill | Section 4 (operating skill: 4.6) |
 | Packaging, deployment, remote access | Section 5 |
 | Development process, Spec, CLAUDE.md, testing | Section 3 |
+| Writing a project development skill (checklists for adding devices/endpoints, releasing) | 3.8 |
 | Self-check before delivering | Section 6 checklist |
 
 ## Architecture: Three-Layer Separation
@@ -69,11 +70,12 @@ Software check chain (after every measurement point, ahead of the feedback crite
 
 - CLI: one JSON document on stdout, notes on stderr; `ok: false` = the command was refused, not a lost connection; on a timed-out reply, check the state, don't resend. State-changing commands carry a request ID, so resending is safe.
 - Simulator by default; writes to the real instrument need an explicit `--live`; every reply carries a `mock` field.
+- New capabilities must be detectable: `version` returns `features`, and the CLI checks before sending (an older server ignores an unknown `dry_run` and treats the dry run as a real start).
 - Endpoints: `status`, `active` (full recipe), `peek` (latest frame), `start --dry-run`, `wait` (block until done and summarize, instead of polling), `activity` (operation log), `version` (including whether it is a simulator).
 - Guardrails in the service: refuse out-of-range values (no clipping); refuse name collisions (no renaming); lock programs and channel switching during a run.
 - Traceability: one operation log (source + sender + device events); a metadata file for every measurement.
 - Batches run in a server-side job queue (append/remove while running), never chained by client-side scripts.
-- Write an agent-facing operating skill, released with the software at the same version, with recovery rules: read `error` first, reconnect only the device that dropped, don't touch unrelated devices, never retry in a loop.
+- Write an agent-facing operating skill: `SKILL.md` (state check first, cheat sheet, typical flow, monitoring, error meanings, recovery rules, etiquette) + `references/` (program formats, REST API) + `scripts/` (offline validator, the CLI itself). The skill carries its own CLI, is released with the software, installed on deploy, same version. Spell out simulator vs. real device, harmless-looking actions that hurt a run, and dated real incidents. Recovery rules: read `error` first, reconnect only the device that dropped, don't touch unrelated devices, never retry in a loop.
 - Shared use: site rules (data ownership, never interrupt others' runs); autonomous decisions: rules authorized in advance + boundaries + human review.
 
 ## Deployment & Remote Operation (playbook section 5)
@@ -120,4 +122,6 @@ Claude Code   implement the frontend from the prototype, integrate, test on the 
 
 Development order: Driver → Config → Safety → Algorithm (Mock first) → Storage → Analysis → UI → Integration. Every driver gets a simulator. Tests split into simulator tests (run after every change) and hardware tests (`pytest -m hardware`: a person runs the hardware smoke script and hands the report back).
 
-Develop while using: when use exposes a problem, fix it and write the lesson into comments, docs and the agent skill — and, if it is general, back into the playbook; rewrite or delete a stale CLAUDE.md.
+Once the project settles, give it a development skill (`.claude/skills/<project>-dev/`): checklists for adding a device, adding an endpoint, releasing; every procedure that changes outward behavior includes "update the operating skill" (playbook 3.8).
+
+Develop while using: when use exposes a problem, fix it and write the lesson into comments, docs, the operating skill or the development skill — and, if it is general, back into the playbook; rewrite or delete a stale CLAUDE.md.
