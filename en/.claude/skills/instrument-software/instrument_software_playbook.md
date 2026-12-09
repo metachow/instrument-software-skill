@@ -621,9 +621,37 @@ Both the design brief and the HTML prototype are essential: the brief describes 
 
 Once the software is in use, development and use alternate.
 
-- When use exposes a problem, fix it and write down *why*: in code comments and docs, in the agent's skill (see 4.6), and — if it is general — back into this playbook.
+- When use exposes a problem, fix it and write down *why*: in code comments and docs; in the agent's operating skill (see 4.6); in the development skill if it concerns how the code is changed (see 3.8); and — if it is general — back into this playbook.
 - Every fix gets a test, to prevent regressions.
-- CLAUDE.md describes the current state only. A CLAUDE.md written during early development tends to go stale quickly, and stale guidance is worse than none: rewrite or delete it promptly, and move what stays true into the skill or the docs.
+- CLAUDE.md describes the current state only. A CLAUDE.md written during early development tends to go stale quickly, and stale guidance is worse than none: rewrite or delete it promptly, and move what stays true into the skill or the docs. Update the places that point to CLAUDE.md too (the README, for one), so they don't point to a file that no longer exists.
+
+### 3.8 Write a Development Skill for the Project
+
+The operating skill in 4.6 is for "an agent using the instrument"; a development skill is for "Claude Code changing this project". Once a project settles, the mistakes come from the change procedures that recur, have many steps, and don't fail right away when a step is missed.
+
+A project's guidance for AI comes in three layers:
+
+| | Who reads it | Contents | Where it lives |
+|---|---|---|---|
+| CLAUDE.md | Claude Code, every time it enters the repo | Project map, hard constraints (e.g. "2636B uses TSP"), where the real device disagrees with the manual, current state | Repo root |
+| Development skill | Claude Code while changing this project | Checklists for adding a device, adding an endpoint, releasing, chasing hangs | `.claude/skills/<project>-dev/` in the repo |
+| Operating skill | Agents using the instrument | State checks, command cheat sheet, recovery rules (4.6) | `skills/<name>/` in the repo, released with the software |
+
+CLAUDE.md is loaded every time, so it holds only the facts needed every time; the development skill loads on demand, so it can spell a procedure out in full. Point to the development skill from CLAUDE.md in one line.
+
+**When to write it.** When the same procedure comes up for the second or third time, or after one "a step was missed" incident. Not early in the project: the procedures haven't settled yet, and what you write goes stale fast (see 3.7).
+
+**What goes in.** One checklist per procedure, listing in order every place to change and how to confirm it's done. Typical procedures:
+
+- **Adding a device**: driver → simulator (same state machine as the real device, 3.6) → replay fixtures for a proprietary protocol (1.8) → configuration and hardware identity → safe state and shutdown order (1.5) → hardware smoke script (3.4) → operating skill and site rules.
+- **Adding a command or endpoint**: command dispatch (shared by WebSocket and REST, 1.6) → service guardrails and the operation log (4.3, 4.4) → the CLI's JSON output → new capabilities that need detecting go into `version`'s `features` (4.1) → every document that describes the endpoint → the operating skill's cheat sheet and references → tests.
+- **Releasing**: bump the version (single source) → build (rebuild the CLI's exe after changing the CLI, or the install script leaves the stale exe out) → package → deploy (5.2) → confirm the software and skill versions on the remote PC.
+- **Chasing "random hangs"** (1.7): the steps of the controlled comparisons, and the causes already ruled out with their evidence, so nobody starts from scratch each time.
+
+Two rules:
+
+- Every procedure that changes outward behavior (a new command, a new device, a new kind of error) has an "update the operating skill" item in its checklist. Two skills drifting apart is exactly where 4.6's "same version" breaks down.
+- Don't write the same interface description in several places (the operating skill's references, the repo docs, a README generated at packaging). Where one copy isn't achievable, list every copy's location in the development skill and update them all when the interface changes.
 
 ---
 
@@ -639,6 +667,7 @@ Once there is a service interface (1.6), an AI agent can operate the instrument 
 - Better still, make resending itself safe: the client generates a request ID for every state-changing command; the service remembers the IDs it has recently executed and, on a repeated ID, returns the earlier result instead of running the command again.
 - Let an environment variable select the server, and say on stderr which server is in use (a local simulator or the real instrument remotely). Default to the local simulator; state-changing commands against the real instrument need an explicit flag (e.g. `--live`) or environment variable. Every reply carries a `mock` field. That way an agent practising or testing can't operate the real instrument by accident.
 - Also document the REST API, so an agent can call it directly when the CLI is unavailable.
+- Make new capabilities detectable: `version` returns a `features` list (e.g. `dry_run`), and the CLI checks it before sending; if the server lacks the feature, the CLI refuses and says why. Older servers ignore fields they don't know: a server that doesn't know `dry_run` treats a dry run as a real start.
 
 ### 4.2 Endpoints Built for Agents
 
@@ -672,14 +701,35 @@ Once there is a service interface (1.6), an AI agent can operate the instrument 
 
 ### 4.6 Write an Operating Skill for the Agent
 
-- Write an agent-facing skill for the instrument: check the state before any action; a command cheat sheet; program formats; what each error means; when to stop and ask a person.
-- Package and release the skill together with the software, at the same version; install it whenever the software is deployed, so agents on the remote PC stay in step with the app.
-- Spell out recovery rules:
+Write an agent-facing skill for the instrument. In practice, an operating skill that works well is organized like this (loaded on demand; the body holds only what every session needs):
+
+| Location | Contents |
+|----------|----------|
+| `SKILL.md` | Find the tools and check the state (always first) → command cheat sheet → the typical flow (write a program → validate offline → dry run → start → confirm it really started → `wait` in the background) → what to use for monitoring and what never to do → where the data goes → rules the instrument enforces and what each error means → recovery rules → etiquette on a shared instrument |
+| `references/` | Program/recipe formats (read before writing any program), the full REST API (for when the CLI is unavailable or a field isn't printed) |
+| `scripts/` | Offline validator (run time, limit checks), the CLI itself |
+
+Key points:
+
+- **The skill carries its own CLI.** Copy the stdlib-only CLI into the skill's `scripts/`, plus a single-file exe for PCs without Python. The installed skill is then self-contained, its commands and documentation always the same version, and it can drive a remote server from another PC. Leave the exe out when it is older than the CLI source: an agent would trust it, and a stale exe lacks the newest commands. Say in the skill how to fall back to REST when an older CLI is in use (argparse says "invalid choice").
+- **Spell out how the simulator differs from the real device**: what it doesn't execute, which readings are synthetic. Otherwise an agent takes an expected oddity on the simulator for a fault, or takes "works on the simulator" to mean it works on the instrument.
+- **Say which instrument a command will move.** When the server address comes from an environment variable, it usually points at a real instrument in another room, possibly in use by someone you can't see.
+- **Name the harmless-looking actions that hurt an experiment.** For example, reading the data file that is being written during a run once wedged the device's USB link until a power cycle. Unless this is written down, an agent assumes "just reading it" is risk-free.
+- **Monitor with `wait`, not polling**: run `wait` in the background and the agent gets a summary when the run ends; for a progress check mid-run, one `peek` is enough.
+- **Put in the description what users actually say**, in the languages they say it, including requests that only name the software or the device and never say "skill". Otherwise an agent won't think to load it.
+
+Release and installation:
+
+- Keep the skill's source in the software repository (e.g. `skills/<name>/`), changed and committed together with the code.
+- An install script copies the skill, together with the latest CLI, into the agent's skills directory. Since it deletes the destination first, have it refuse any destination that isn't the skill's own folder name.
+- Put the skill in the release bundle; the deploy script (5.2) installs it after the software is deployed and has passed the version check, so agents on the remote PC run the same version as the app. A failed skill install is reported, not rolled back: the software has already been verified.
+
+Spell out recovery rules:
   1. Read `error` first. A refused request gets the same refusal on every retry; change the request or the state it names.
   2. Reconnect only when the status says the link is down, and only the device that dropped.
   3. Never operate one device to "fix" another (e.g. toggling valves over a sensor problem interrupts gas flow to the sample).
   4. Never put a recovery sequence in a retry loop: try once; if it doesn't clear, stop and report `error`, the status and the operation log.
-- Real incidents and their lessons, written into the skill, work better than abstract rules.
+- Real incidents written into the skill, with the date and the consequence (e.g. "one day a client-side script raced the server's job queue to start a run, and a run was lost"), work better than abstract rules: the agent can see why a rule exists, and is less likely to argue its way around it.
 
 ### 4.7 Several People, One Instrument
 
@@ -796,7 +846,9 @@ Quick reference checklist for instrument control software development:
 - [ ] Lock critical operations during a measurement
 - [ ] One operation log (with source and sender) + a metadata file per measurement
 - [ ] Server-side job queue (append/remove while running)
-- [ ] Agent skill released with the software (including recovery rules)
+- [ ] New capabilities detectable (`features` in `version`); the CLI checks before sending
+- [ ] Operating skill released with the software (including recovery rules), carrying its own CLI, installed on deploy
+- [ ] Project development skill: checklists for adding devices/endpoints and releasing, each with "update the operating skill"
 - [ ] Site rules for shared use
 
 ### Deployment & Remote
